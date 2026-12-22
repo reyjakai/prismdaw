@@ -1,5 +1,6 @@
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use prism_core::{PlaylistClip, Project};
+use std::time::Instant;
 
 pub enum PlaylistEvent {
     SelectTrackAndPattern { track_idx: usize, pattern_id: u64 },
@@ -12,6 +13,8 @@ pub struct PlaylistState {
     pub scroll_x_beats: f32,
     pub row_height: f32,
     dragging_clip: Option<(usize, u64, f64)>, // (track_idx, clip_id, grab_offset)
+    last_seek_beat: Option<f64>,
+    last_seek_at: Instant,
 }
 
 impl Default for PlaylistState {
@@ -21,6 +24,8 @@ impl Default for PlaylistState {
             scroll_x_beats: 0.0,
             row_height: 28.0,
             dragging_clip: None,
+            last_seek_beat: None,
+            last_seek_at: Instant::now() - std::time::Duration::from_secs(1),
         }
     }
 }
@@ -126,13 +131,27 @@ impl PlaylistState {
         let beat_to_x = |b: f64| -> f32 { body_rect.min.x + (b as f32 - scroll_x) * ppb };
         let x_to_beat = |x: f32| -> f64 { ((x - body_rect.min.x) / ppb + scroll_x).max(0.0) as f64 };
 
-        // Ruler seek
+        // Ruler seek (debounced: holding still never spams SeekBeat/retriggers audio!)
         let ruler_resp = ui.interact(ruler_rect, ui.id().with("pl_ruler"), Sense::click_and_drag());
-        if (ruler_resp.clicked() || ruler_resp.dragged())
+        if (ruler_resp.clicked() || ruler_resp.drag_started())
             && let Some(pos) = ruler_resp.interact_pointer_pos()
         {
             let b = (x_to_beat(pos.x)).round().max(0.0);
+            self.last_seek_beat = Some(b);
+            self.last_seek_at = Instant::now();
             events.push(PlaylistEvent::SeekBeat(b));
+        } else if ruler_resp.dragged()
+            && let Some(pos) = ruler_resp.interact_pointer_pos()
+        {
+            let b = (x_to_beat(pos.x)).round().max(0.0);
+            let moved = self.last_seek_beat.is_none_or(|prev| (prev - b).abs() > 1e-4);
+            if moved && self.last_seek_at.elapsed().as_millis() >= 70 {
+                self.last_seek_beat = Some(b);
+                self.last_seek_at = Instant::now();
+                events.push(PlaylistEvent::SeekBeat(b));
+            }
+        } else if !ruler_resp.is_pointer_button_down_on() {
+            self.last_seek_beat = None;
         }
 
         let painter = ui.painter_at(full_rect);

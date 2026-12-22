@@ -1,6 +1,7 @@
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use prism_core::{Note, Project};
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PianoRollTool {
@@ -177,6 +178,8 @@ pub struct PianoRollState {
     clipboard: Vec<Note>,
     drag: Option<DragAction>,
     active_key_preview: Option<u8>,
+    last_seek_beat: Option<f64>,
+    last_seek_at: Instant,
 }
 
 impl Default for PianoRollState {
@@ -197,6 +200,8 @@ impl Default for PianoRollState {
             clipboard: Vec::new(),
             drag: None,
             active_key_preview: None,
+            last_seek_beat: None,
+            last_seek_at: Instant::now() - std::time::Duration::from_secs(1),
         }
     }
 }
@@ -526,14 +531,33 @@ impl PianoRollState {
             }
         }
 
-        // Ruler seek interaction
+        // Ruler seek interaction (debounced so clicking & holding never spams SeekBeat/audio!)
         let ruler_resp = ui.interact(ruler_rect, ui.id().with("pr_ruler"), Sense::click_and_drag());
-        if (ruler_resp.clicked() || ruler_resp.dragged())
+        if (ruler_resp.clicked() || ruler_resp.drag_started())
             && let Some(pos) = ruler_resp.interact_pointer_pos()
         {
             let beat = ((pos.x - ruler_rect.min.x) / self.pixels_per_beat + self.scroll_x_beats)
                 .max(0.0) as f64;
-            events.push(PianoRollEvent::SeekBeat(self.snap.snap(beat)));
+            let snapped = self.snap.snap(beat);
+            self.last_seek_beat = Some(snapped);
+            self.last_seek_at = Instant::now();
+            events.push(PianoRollEvent::SeekBeat(snapped));
+        } else if ruler_resp.dragged()
+            && let Some(pos) = ruler_resp.interact_pointer_pos()
+        {
+            let beat = ((pos.x - ruler_rect.min.x) / self.pixels_per_beat + self.scroll_x_beats)
+                .max(0.0) as f64;
+            let snapped = self.snap.snap(beat);
+            let moved = self
+                .last_seek_beat
+                .is_none_or(|prev| (prev - snapped).abs() > 1e-4);
+            if moved && self.last_seek_at.elapsed().as_millis() >= 70 {
+                self.last_seek_beat = Some(snapped);
+                self.last_seek_at = Instant::now();
+                events.push(PianoRollEvent::SeekBeat(snapped));
+            }
+        } else if !ruler_resp.is_pointer_button_down_on() {
+            self.last_seek_beat = None;
         }
 
         let painter = ui.painter_at(full_rect);
@@ -1243,7 +1267,9 @@ impl PianoRollState {
                 if let Some(pat) = project.pattern_mut(active_pattern_id) {
                     let mut changed = false;
                     for n in &mut pat.notes {
-                        if (n.start_beat - target_beat).abs() <= tol {
+                        if (n.start_beat - target_beat).abs() <= tol
+                            && (n.velocity - new_vel).abs() > 1e-3
+                        {
                             n.velocity = new_vel;
                             changed = true;
                         }
