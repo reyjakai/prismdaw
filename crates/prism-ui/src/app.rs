@@ -4,7 +4,9 @@ use crate::piano_roll::{PianoRollEvent, PianoRollState};
 use crate::playlist::{PlaylistEvent, PlaylistState};
 use crate::synth_popup::{SynthPopupEvent, show_prism_synth_popup};
 use crate::synth_ui::{SynthUiAction, show_instrument_panel};
-use crate::user_data::{AppConfig, delete_user_preset, load_user_presets, save_user_preset};
+use crate::user_data::{
+    AppConfig, delete_user_preset, load_user_presets, save_user_preset, user_kits_dir,
+};
 use egui::{self, Color32, Rect, Vec2};
 use prism_core::{
     BuiltinDrum, GlobalVstOverride, InstrumentKind, Pattern, PlaylistClip, PrismSynthParams,
@@ -363,7 +365,9 @@ impl PrismApp {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let out_path = PathBuf::from("kits").join(format!("{slug}.prismkit"));
+        let kits_dir = user_kits_dir();
+        let _ = std::fs::create_dir_all(&kits_dir);
+        let out_path = kits_dir.join(format!("{slug}.prismkit"));
         let sr = self.engine.sample_rate as u32;
         let tx = self.bg_tx.clone();
         self.status_text = format!(
@@ -451,6 +455,7 @@ impl PrismApp {
                             reload_spec = Some(vp.clone());
                             need_sync = true;
                         }
+                        self.browser.refresh(&self.config.browser_folders);
                         self.status_text = format!("Captured portable .prismkit -> {kp}");
                         if let Some(vp) = reload_spec {
                             self.reload_vst_track_async(track_id, vp);
@@ -462,6 +467,7 @@ impl PrismApp {
                 },
                 BgResult::FlKitsCaptured { flp_path, result } => match result {
                     Ok(count) => {
+                        self.browser.refresh(&self.config.browser_folders);
                         self.import_flp_path(&flp_path);
                         self.status_text = format!(
                             "Captured {count} FL-native .prismkit(s) via FL64.exe & loaded '{}'!",
@@ -595,11 +601,39 @@ impl PrismApp {
                     self.status_text = format!("Applied PrismSynth preset '{pname}' to '{tname}'");
                 }
             }
+            BrowserDragPayload::Kit(path) => {
+                let kit_name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("PrismKit")
+                    .to_string();
+                let vp = VstPluginParams {
+                    plugin_name: kit_name.clone(),
+                    vst3_path: String::new(),
+                    mode: VstBackendMode::PortableKit,
+                    kit_path: Some(path.to_string_lossy().to_string()),
+                    is_drum_kit: kit_name.to_lowercase().contains("drum"),
+                    vst3_state_hex: None,
+                };
+                if let Some(track) = self.project.tracks.get_mut(track_idx) {
+                    let tid = track.id;
+                    self.open_vst_editors.remove(&tid);
+                    self.vst_editor_handles.remove(&tid);
+                    track.name = kit_name.clone();
+                    track.instrument = InstrumentKind::VstPlugin(vp.clone());
+                    self.sync_project();
+                    self.reload_vst_track_async(tid, vp);
+                    self.status_text = format!("Loaded portable kit '{kit_name}'");
+                }
+            }
         }
     }
 
     fn add_track_with_browser_payload(&mut self, payload: BrowserDragPayload) {
-        let is_drum = !matches!(payload, BrowserDragPayload::SynthPreset(_));
+        let is_drum = matches!(
+            payload,
+            BrowserDragPayload::Sample(_) | BrowserDragPayload::BuiltinDrum(_)
+        );
         self.add_track(is_drum);
         let idx = self.active_track_idx;
         self.apply_browser_payload_to_track(idx, payload);
@@ -794,25 +828,31 @@ impl PrismApp {
         }
     }
 
+    fn capture_flp_kits_path(&mut self, path: PathBuf) {
+        self.status_text = format!(
+            "Auto-capturing Harmor / FL-native & VST kits via FL64.exe for {}...",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or(".flp")
+        );
+        let tx = self.bg_tx.clone();
+        let kits_dir = user_kits_dir();
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&kits_dir);
+            let res = capture_flp_all_kits(&path, &kits_dir, false)
+                .map(|v| v.len())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgResult::FlKitsCaptured {
+                flp_path: path,
+                result: res,
+            });
+        });
+    }
+
     fn do_capture_fl_native_kits(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("FL Studio Project", &["flp"])
             .pick_file()
         {
-            self.status_text = format!(
-                "Importing & auto-capturing all VST + FL-native kits for {}...",
-                path.file_name().and_then(|s| s.to_str()).unwrap_or(".flp")
-            );
-            let tx = self.bg_tx.clone();
-            std::thread::spawn(move || {
-                let res = capture_flp_all_kits(&path, std::path::Path::new("kits"), false)
-                    .map(|v| v.len())
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(BgResult::FlKitsCaptured {
-                    flp_path: path,
-                    result: res,
-                });
-            });
+            self.capture_flp_kits_path(path);
         }
     }
 
@@ -1094,11 +1134,11 @@ impl PrismApp {
         let playhead_beat = self.engine.playhead_beat();
         let (peak_l, peak_r) = self.engine.master_peaks();
 
-        // Keep UI smooth during playback or while a native VST GUI is open, and low-power when idle
+        // Keep UI silky 60 FPS during playback (2ms multi-threaded renderer!), responsive for VST GUIs, and idle-quiet
         let repaint_ms = if playing {
-            33
+            16
         } else if !self.open_vst_editors.is_empty() {
-            40
+            33
         } else {
             250
         };
@@ -1490,6 +1530,9 @@ impl PrismApp {
                                     self.open_project_path(&path);
                                 }
                             }
+                            BrowserAction::CaptureFlpKits(path) => {
+                                self.capture_flp_kits_path(path);
+                            }
                             BrowserAction::PreviewSample(path) => match load_sample_file(&path) {
                                 Ok(loaded) => {
                                     self.engine.send(AudioCommand::PreviewOneShot {
@@ -1553,6 +1596,17 @@ impl PrismApp {
                                 self.add_track_with_browser_payload(
                                     BrowserDragPayload::SynthPreset(preset),
                                 );
+                            }
+                            BrowserAction::ReplaceActiveWithKit(path) => {
+                                self.ensure_valid_selection();
+                                let idx = self.active_track_idx;
+                                self.apply_browser_payload_to_track(
+                                    idx,
+                                    BrowserDragPayload::Kit(path),
+                                );
+                            }
+                            BrowserAction::AddKitAsNewTrack(path) => {
+                                self.add_track_with_browser_payload(BrowserDragPayload::Kit(path));
                             }
                             BrowserAction::StartDrag(payload) => {
                                 self.dragging_browser = Some(payload);
@@ -2124,6 +2178,9 @@ impl PrismApp {
                             PlaylistEvent::SeekBeat(b) => {
                                 self.engine.send(AudioCommand::SeekBeat(b));
                             }
+                            PlaylistEvent::UntetherFollow => {
+                                self.follow_playhead = false;
+                            }
                             PlaylistEvent::ProjectModified => dirty = true,
                         }
                     }
@@ -2164,6 +2221,9 @@ impl PrismApp {
                     }
                     PianoRollEvent::SeekBeat(b) => {
                         self.engine.send(AudioCommand::SeekBeat(b));
+                    }
+                    PianoRollEvent::UntetherFollow => {
+                        self.follow_playhead = false;
                     }
                     PianoRollEvent::ProjectModified => dirty = true,
                 }

@@ -5,6 +5,7 @@ use std::time::Instant;
 pub enum PlaylistEvent {
     SelectTrackAndPattern { track_idx: usize, pattern_id: u64 },
     SeekBeat(f64),
+    UntetherFollow,
     ProjectModified,
 }
 
@@ -13,6 +14,7 @@ pub struct PlaylistState {
     pub scroll_x_beats: f32,
     pub row_height: f32,
     dragging_clip: Option<(usize, u64, f64)>, // (track_idx, clip_id, grab_offset)
+    middle_panning: bool,
     last_seek_beat: Option<f64>,
     last_seek_at: Instant,
 }
@@ -24,6 +26,7 @@ impl Default for PlaylistState {
             scroll_x_beats: 0.0,
             row_height: 28.0,
             dragging_clip: None,
+            middle_panning: false,
             last_seek_beat: None,
             last_seek_at: Instant::now() - std::time::Duration::from_secs(1),
         }
@@ -77,6 +80,25 @@ impl PlaylistState {
         let pointer_in_pl = ui
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|p| full_rect.contains(p));
+        let mut user_scrolled_h = false;
+        let middle_down = ui.input(|i| i.pointer.middle_down());
+        let middle_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
+        if !middle_down {
+            self.middle_panning = false;
+        } else if middle_pressed && (body_resp.hovered() || pointer_in_pl) {
+            self.middle_panning = true;
+        }
+
+        if self.middle_panning {
+            let ptr_delta = ui.input(|i| i.pointer.delta());
+            if ptr_delta.x.abs() > 0.01 {
+                self.scroll_x_beats =
+                    (self.scroll_x_beats - ptr_delta.x / self.pixels_per_beat).max(0.0);
+                user_scrolled_h = true;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+
         if body_resp.hovered() || pointer_in_pl {
             let (delta, raw_delta, ctrl, alt, hover_pos) = ui.input(|i| {
                 (
@@ -106,19 +128,20 @@ impl PlaylistState {
                     self.row_height = (self.row_height * factor).clamp(18.0, 64.0);
                 }
                 self.scroll_x_beats = (anchor_beat - cursor_x / self.pixels_per_beat).max(0.0);
+                user_scrolled_h = true;
             } else if delta.x.abs() > 0.1 || delta.y.abs() > 0.1 {
                 let dx = if delta.x.abs() >= delta.y.abs() { delta.x } else { delta.y };
                 self.scroll_x_beats = (self.scroll_x_beats - dx / self.pixels_per_beat).max(0.0);
-            }
-
-            if ui.input(|i| i.pointer.middle_down()) {
-                let ptr_delta = ui.input(|i| i.pointer.delta());
-                self.scroll_x_beats = (self.scroll_x_beats - ptr_delta.x / self.pixels_per_beat).max(0.0);
+                user_scrolled_h = true;
             }
         }
 
-        // FL Studio-style Auto-Scroll on Playlist too
-        if playing && follow_playhead && body_rect.width() > 40.0 {
+        if user_scrolled_h && playing && follow_playhead {
+            events.push(PlaylistEvent::UntetherFollow);
+        }
+
+        // FL Studio-style Auto-Scroll on Playlist (yields immediately when user scrolls/pans!)
+        if playing && follow_playhead && !user_scrolled_h && !self.middle_panning && body_rect.width() > 40.0 {
             let vis_beats = body_rect.width() / self.pixels_per_beat;
             let ph = playhead_beat as f32;
             if ph < self.scroll_x_beats || ph > self.scroll_x_beats + vis_beats * 0.88 {
@@ -337,12 +360,18 @@ impl PlaylistState {
             }
         }
 
-        // Playhead
-        let ph_x = beat_to_x(playhead_beat);
+        // Crisp pixel-snapped Playhead (no subpixel shimmer during 60 FPS playback!)
+        let ph_x = beat_to_x(playhead_beat).round();
         if ph_x >= body_rect.min.x && ph_x <= body_rect.max.x {
-            bp.line_segment(
-                [Pos2::new(ph_x, body_rect.min.y), Pos2::new(ph_x, body_rect.max.y)],
-                Stroke::new(1.6_f32, Color32::from_rgb(90, 240, 155)),
+            bp.rect_filled(
+                Rect::from_min_max(Pos2::new(ph_x, body_rect.min.y), Pos2::new(ph_x + 2.0, body_rect.max.y)),
+                0.0,
+                Color32::from_rgb(90, 240, 155),
+            );
+            rp.rect_filled(
+                Rect::from_min_max(Pos2::new(ph_x - 2.0, ruler_rect.max.y - 6.0), Pos2::new(ph_x + 4.0, ruler_rect.max.y)),
+                1.0,
+                Color32::from_rgb(90, 240, 155),
             );
         }
 

@@ -1,4 +1,4 @@
-use crate::user_data::{default_project_roots, default_sample_roots};
+use crate::user_data::{default_kit_roots, default_project_roots, default_sample_roots};
 use egui::{self, Color32, Sense};
 use prism_core::{BuiltinDrum, PrismSynthParams};
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub enum BrowserFileKind {
     Project,
     Audio,
+    Kit,
 }
 
 #[derive(Debug, Clone)]
@@ -34,15 +35,16 @@ pub enum BrowserDragPayload {
     Sample(PathBuf),
     BuiltinDrum(BuiltinDrum),
     SynthPreset(PrismSynthParams),
+    Kit(PathBuf),
 }
 
 impl BrowserDragPayload {
     pub fn display_label(&self) -> String {
         match self {
-            BrowserDragPayload::Sample(p) => p
+            BrowserDragPayload::Sample(p) | BrowserDragPayload::Kit(p) => p
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Sample".into()),
+                .unwrap_or_else(|| "File".into()),
             BrowserDragPayload::BuiltinDrum(d) => d.label().to_string(),
             BrowserDragPayload::SynthPreset(pr) => pr.preset_name.clone(),
         }
@@ -52,6 +54,7 @@ impl BrowserDragPayload {
 pub enum BrowserAction {
     LoadExample(&'static str),
     OpenProjectFile(PathBuf),
+    CaptureFlpKits(PathBuf),
     PreviewSample(PathBuf),
     ReplaceActiveWithSample(PathBuf),
     AddSampleAsNewTrack(PathBuf),
@@ -60,6 +63,8 @@ pub enum BrowserAction {
     AddDrumAsNewTrack(BuiltinDrum),
     ApplySynthPresetToActive(PrismSynthParams),
     AddSynthPresetAsNewTrack(PrismSynthParams),
+    ReplaceActiveWithKit(PathBuf),
+    AddKitAsNewTrack(PathBuf),
     StartDrag(BrowserDragPayload),
     RevealInExplorer(PathBuf),
     AddCustomFolder(PathBuf),
@@ -70,6 +75,7 @@ pub struct BrowserState {
     pub search: String,
     pub selected_key: Option<String>,
     pub project_roots: Vec<BrowserRoot>,
+    pub kit_roots: Vec<BrowserRoot>,
     pub sample_roots: Vec<BrowserRoot>,
     pub custom_roots: Vec<BrowserRoot>,
 }
@@ -80,6 +86,7 @@ impl BrowserState {
             search: String::new(),
             selected_key: None,
             project_roots: Vec::new(),
+            kit_roots: Vec::new(),
             sample_roots: Vec::new(),
             custom_roots: Vec::new(),
         };
@@ -91,7 +98,16 @@ impl BrowserState {
         self.project_roots = default_project_roots()
             .into_iter()
             .map(|(label, path)| {
-                let nodes = scan_folder(&path, 0, 3, true, false);
+                let nodes = scan_folder(&path, 0, 3, true, false, false);
+                BrowserRoot { label, path, nodes }
+            })
+            .filter(|r| !r.nodes.is_empty())
+            .collect();
+
+        self.kit_roots = default_kit_roots()
+            .into_iter()
+            .map(|(label, path)| {
+                let nodes = scan_folder(&path, 0, 2, false, false, true);
                 BrowserRoot { label, path, nodes }
             })
             .filter(|r| !r.nodes.is_empty())
@@ -100,7 +116,7 @@ impl BrowserState {
         self.sample_roots = default_sample_roots()
             .into_iter()
             .map(|(label, path)| {
-                let nodes = scan_folder(&path, 0, 3, false, true);
+                let nodes = scan_folder(&path, 0, 3, false, true, false);
                 BrowserRoot { label, path, nodes }
             })
             .filter(|r| !r.nodes.is_empty())
@@ -114,7 +130,7 @@ impl BrowserState {
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.display().to_string());
-                let nodes = scan_folder(path, 0, 3, true, true);
+                let nodes = scan_folder(path, 0, 3, true, true, true);
                 BrowserRoot { label, path: path.clone(), nodes }
             })
             .collect();
@@ -365,7 +381,35 @@ impl BrowserState {
                     });
                 }
 
-                // 4. Existing Projects (PrismDAW + FL Studio projects)
+                // 4. Captured Portable Kits (.prismkit — Harmor, VSTs, zero-dep on Win & Linux!)
+                if !self.kit_roots.is_empty() {
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("Captured Kits (.prismkit)")
+                            .strong()
+                            .color(Color32::from_rgb(130, 232, 185)),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for root in &self.kit_roots {
+                            if !searching || nodes_match(&root.nodes, &query) {
+                                egui::CollapsingHeader::new(&root.label)
+                                    .id_salt(("kit_root", &root.path))
+                                    .default_open(searching)
+                                    .show(ui, |ui| {
+                                        render_nodes(
+                                            ui,
+                                            &root.nodes,
+                                            &query,
+                                            &mut self.selected_key,
+                                            &mut actions,
+                                        );
+                                    });
+                            }
+                        }
+                    });
+                }
+
+                // 5. Existing Projects (PrismDAW + FL Studio projects)
                 if !self.project_roots.is_empty() {
                     egui::CollapsingHeader::new(
                         egui::RichText::new("Projects")
@@ -539,6 +583,15 @@ fn render_nodes(
                                 actions.push(BrowserAction::OpenProjectFile(path.clone()));
                                 ui.close_menu();
                             }
+                            if path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("flp"))
+                                && ui.button("Import & Capture Harmor / FL Kits").clicked()
+                            {
+                                actions.push(BrowserAction::CaptureFlpKits(path.clone()));
+                                ui.close_menu();
+                            }
                             if ui.button("Reveal in File Explorer").clicked() {
                                 actions.push(BrowserAction::RevealInExplorer(path.clone()));
                                 ui.close_menu();
@@ -614,6 +667,62 @@ fn render_nodes(
                             );
                         });
                     }
+                    BrowserFileKind::Kit => {
+                        let nice = name.strip_suffix(".prismkit").unwrap_or(name);
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(nice)
+                                        .color(Color32::from_rgb(142, 232, 192)),
+                                )
+                                .frame(false)
+                                .selected(is_sel)
+                                .sense(Sense::click_and_drag()),
+                            );
+                            if resp.clicked() {
+                                *selected_key = Some(sel_id);
+                            }
+                            if resp.drag_started() {
+                                actions.push(BrowserAction::StartDrag(
+                                    BrowserDragPayload::Kit(path.clone()),
+                                ));
+                            }
+                            if resp.double_clicked() {
+                                actions.push(BrowserAction::ReplaceActiveWithKit(path.clone()));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Replace Active Track").clicked() {
+                                    actions.push(BrowserAction::ReplaceActiveWithKit(path.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Add as New Kit Track").clicked() {
+                                    actions.push(BrowserAction::AddKitAsNewTrack(path.clone()));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Reveal in File Explorer").clicked() {
+                                    actions.push(BrowserAction::RevealInExplorer(path.clone()));
+                                    ui.close_menu();
+                                }
+                            });
+                            resp.on_hover_text(format!(
+                                "Drag onto any track to replace • Double-click or '+' to load\n{}",
+                                path.display()
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("+")
+                                        .on_hover_text("Add as new Portable Kit track")
+                                        .clicked()
+                                    {
+                                        actions.push(BrowserAction::AddKitAsNewTrack(path.clone()));
+                                    }
+                                },
+                            );
+                        });
+                    }
                 }
             }
         }
@@ -626,6 +735,7 @@ fn scan_folder(
     max_depth: usize,
     want_projects: bool,
     want_audio: bool,
+    want_kits: bool,
 ) -> Vec<BrowserNode> {
     if depth > max_depth {
         return Vec::new();
@@ -644,7 +754,14 @@ fn scan_folder(
         }
         if path.is_dir() {
             if depth < max_depth {
-                let children = scan_folder(&path, depth + 1, max_depth, want_projects, want_audio);
+                let children = scan_folder(
+                    &path,
+                    depth + 1,
+                    max_depth,
+                    want_projects,
+                    want_audio,
+                    want_kits,
+                );
                 if !children.is_empty() {
                     dirs.push(BrowserNode::Dir { name, children });
                 }
@@ -659,6 +776,8 @@ fn scan_folder(
                 && (low.ends_with(".wav") || low.ends_with(".ogg") || low.ends_with(".mp3"))
             {
                 Some(BrowserFileKind::Audio)
+            } else if want_kits && low.ends_with(".prismkit") {
+                Some(BrowserFileKind::Kit)
             } else {
                 None
             };

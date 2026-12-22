@@ -6,6 +6,62 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+fn resolve_kit_path(raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.exists() {
+        return p.to_path_buf();
+    }
+    if let Some(fname) = p.file_name() {
+        // Check persistent cross-platform user kits folder (%APPDATA%\PrismDAW\kits or ~/.config/prismdaw/kits)
+        #[cfg(target_os = "windows")]
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let cand = PathBuf::from(appdata).join("PrismDAW").join("kits").join(fname);
+            if cand.exists() {
+                return cand;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(home) = std::env::var("HOME") {
+            let cand = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("PrismDAW")
+                .join("kits")
+                .join(fname);
+            if cand.exists() {
+                return cand;
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+                && !xdg.trim().is_empty()
+            {
+                let cand = PathBuf::from(xdg).join("prismdaw").join("kits").join(fname);
+                if cand.exists() {
+                    return cand;
+                }
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                let cand = PathBuf::from(home)
+                    .join(".config")
+                    .join("prismdaw")
+                    .join("kits")
+                    .join(fname);
+                if cand.exists() {
+                    return cand;
+                }
+            }
+        }
+        // Fallback: local ./kits/<fname>
+        let local = PathBuf::from("kits").join(fname);
+        if local.exists() {
+            return local;
+        }
+    }
+    p.to_path_buf()
+}
+
 fn load_kit_cached(path: &Path) -> Result<Arc<PrismKit>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<PrismKit>>>> = OnceLock::new();
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -51,7 +107,8 @@ pub fn build_vst_backend(
                 if let Some(kit_path) = params.kit_path.as_deref() {
                     // FL-native instruments (e.g. Harmor) or VSTs not installed locally fall back
                     // cleanly to their Portable .prismkit even when global override is ForceNativeVst3!
-                    let kit = load_kit_cached(Path::new(kit_path))?;
+                    let resolved = resolve_kit_path(kit_path);
+                    let kit = load_kit_cached(&resolved)?;
                     return Ok(VstBackendInstance::Kit(KitPlayer::new(sample_rate, kit)));
                 }
                 return Err(anyhow!("Local VST not found at '{}'", params.vst3_path));
@@ -67,7 +124,8 @@ pub fn build_vst_backend(
                 .kit_path
                 .as_deref()
                 .ok_or_else(|| anyhow!("No .prismkit captured or assigned for '{}'", params.plugin_name))?;
-            let kit = load_kit_cached(Path::new(kit_path))?;
+            let resolved = resolve_kit_path(kit_path);
+            let kit = load_kit_cached(&resolved)?;
             Ok(VstBackendInstance::Kit(KitPlayer::new(sample_rate, kit)))
         }
     }

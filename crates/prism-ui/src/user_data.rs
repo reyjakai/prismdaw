@@ -143,6 +143,11 @@ pub fn user_presets_dir() -> PathBuf {
     prism_config_dir().join("presets")
 }
 
+/// Persistent cross-platform directory storing captured `.prismkit` instruments (Harmor, VSTs, etc.).
+pub fn user_kits_dir() -> PathBuf {
+    prism_config_dir().join("kits")
+}
+
 /// Returns `true` if `name` matches one of the built-in factory presets (always protected!).
 pub fn is_builtin_preset_name(name: &str) -> bool {
     PrismSynthParams::presets()
@@ -253,6 +258,25 @@ pub fn default_project_roots() -> Vec<(String, PathBuf)> {
         let fl_proj = docs.join("Image-Line").join("FL Studio").join("Projects");
         if fl_proj.exists() {
             roots.push(("FL Studio Projects".into(), fl_proj));
+        }
+    }
+    roots
+}
+
+pub fn default_kit_roots() -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+    let user_kits = user_kits_dir();
+    if user_kits.exists() {
+        roots.push(("My Captured Kits".into(), user_kits));
+    }
+    let local_kits = PathBuf::from("kits");
+    if local_kits.exists() {
+        roots.push(("Local Kits".into(), local_kits));
+    }
+    if let Some(docs) = user_documents_dir() {
+        let doc_kits = docs.join("PrismDAW").join("Kits");
+        if doc_kits.exists() {
+            roots.push(("Documents Kits".into(), doc_kits));
         }
     }
     roots

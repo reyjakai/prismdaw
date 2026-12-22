@@ -159,6 +159,7 @@ pub enum PianoRollEvent {
     PreviewOn { pitch: u8, velocity: f32 },
     PreviewOff { pitch: u8 },
     SeekBeat(f64),
+    UntetherFollow,
     ProjectModified,
 }
 
@@ -177,6 +178,7 @@ pub struct PianoRollState {
     pub selected_notes: HashSet<u64>,
     clipboard: Vec<Note>,
     drag: Option<DragAction>,
+    middle_panning: bool,
     active_key_preview: Option<u8>,
     last_seek_beat: Option<f64>,
     last_seek_at: Instant,
@@ -199,6 +201,7 @@ impl Default for PianoRollState {
             selected_notes: HashSet::new(),
             clipboard: Vec::new(),
             drag: None,
+            middle_panning: false,
             active_key_preview: None,
             last_seek_beat: None,
             last_seek_at: Instant::now() - std::time::Duration::from_secs(1),
@@ -464,20 +467,34 @@ impl PianoRollState {
             Vec2::new((avail.width() - key_w).max(40.0), vel_h),
         );
 
-        // FL Studio-style Auto-Scroll (page-follow playhead while playing)
-        if playing && follow_playhead && grid_rect.width() > 40.0 {
-            let vis_beats = grid_rect.width() / self.pixels_per_beat;
-            let ph = playhead_beat as f32;
-            if ph < self.scroll_x_beats || ph > self.scroll_x_beats + vis_beats * 0.88 {
-                self.scroll_x_beats = (ph - vis_beats * 0.12).max(0.0);
-            }
-        }
-
-        // Handle FL Studio-style scroll & cursor-anchored zoom over grid (and piano keys)
+        // Handle FL Studio-style scroll, smooth latched middle-mouse pan & cursor-anchored zoom!
         let grid_resp = ui.interact(grid_rect, ui.id().with("pr_grid"), Sense::click_and_drag());
         let pointer_in_roll = ui
             .input(|i| i.pointer.hover_pos())
             .is_some_and(|p| grid_rect.contains(p) || keys_rect.contains(p) || ruler_rect.contains(p));
+
+        let mut user_scrolled_h = false;
+        let middle_down = ui.input(|i| i.pointer.middle_down());
+        let middle_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
+        if !middle_down {
+            self.middle_panning = false;
+        } else if middle_pressed && (grid_resp.hovered() || pointer_in_roll) {
+            self.middle_panning = true;
+        }
+
+        if self.middle_panning {
+            let delta = ui.input(|i| i.pointer.delta());
+            if delta.x.abs() > 0.01 {
+                self.scroll_x_beats =
+                    (self.scroll_x_beats - delta.x / self.pixels_per_beat).max(0.0);
+                user_scrolled_h = true;
+            }
+            if delta.y.abs() > 0.01 {
+                self.top_pitch = (self.top_pitch + delta.y / self.row_height).clamp(24.0, 127.0);
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+
         if grid_resp.hovered() || pointer_in_roll {
             let (scroll_delta, raw_scroll, ctrl, alt, shift, hover_pos) = ui.input(|i| {
                 (
@@ -515,19 +532,29 @@ impl PianoRollState {
 
                 self.scroll_x_beats = (anchor_beat - cursor_x / self.pixels_per_beat).max(0.0);
                 self.top_pitch = (anchor_pitch + cursor_y / self.row_height).clamp(24.0, 127.0);
+                user_scrolled_h = true;
             } else if shift || scroll_delta.x.abs() > scroll_delta.y.abs() {
                 let dx = if shift { scroll_delta.y } else { scroll_delta.x };
-                self.scroll_x_beats = (self.scroll_x_beats - dx / self.pixels_per_beat).max(0.0);
+                if dx.abs() > 0.1 {
+                    self.scroll_x_beats = (self.scroll_x_beats - dx / self.pixels_per_beat).max(0.0);
+                    user_scrolled_h = true;
+                }
             } else if scroll_delta.y.abs() > 0.1 {
                 self.top_pitch =
                     (self.top_pitch + scroll_delta.y / self.row_height * 0.6).clamp(24.0, 127.0);
             }
+        }
 
-            // Middle-click pan
-            if ui.input(|i| i.pointer.middle_down()) {
-                let delta = ui.input(|i| i.pointer.delta());
-                self.scroll_x_beats = (self.scroll_x_beats - delta.x / self.pixels_per_beat).max(0.0);
-                self.top_pitch = (self.top_pitch + delta.y / self.row_height).clamp(24.0, 127.0);
+        if user_scrolled_h && playing && follow_playhead {
+            events.push(PianoRollEvent::UntetherFollow);
+        }
+
+        // FL Studio-style Auto-Scroll (yields immediately when user scrolls/pans!)
+        if playing && follow_playhead && !user_scrolled_h && !self.middle_panning && grid_rect.width() > 40.0 {
+            let vis_beats = grid_rect.width() / self.pixels_per_beat;
+            let ph = playhead_beat as f32;
+            if ph < self.scroll_x_beats || ph > self.scroll_x_beats + vis_beats * 0.88 {
+                self.scroll_x_beats = (ph - vis_beats * 0.12).max(0.0);
             }
         }
 
@@ -1240,15 +1267,19 @@ impl PianoRollState {
             );
         }
 
-        // --- Draw Playhead Line ---
-        let ph_x = beat_to_x(playhead_beat);
+        // --- Draw Crisp Pixel-Snapped Playhead Line (no subpixel shimmer during 60 FPS playback!) ---
+        let ph_x = beat_to_x(playhead_beat).round();
         if ph_x >= grid_rect.min.x && ph_x <= grid_rect.max.x {
-            grid_painter.line_segment(
-                [Pos2::new(ph_x, grid_rect.min.y), Pos2::new(ph_x, grid_rect.max.y)],
-                Stroke::new(1.8_f32, Color32::from_rgb(90, 240, 155)),
+            grid_painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(ph_x, grid_rect.min.y),
+                    Pos2::new(ph_x + 2.0, grid_rect.max.y),
+                ),
+                0.0,
+                Color32::from_rgb(90, 240, 155),
             );
             ruler_painter.circle_filled(
-                Pos2::new(ph_x, ruler_rect.max.y - 4.0),
+                Pos2::new(ph_x + 1.0, ruler_rect.max.y - 4.0),
                 4.0,
                 Color32::from_rgb(90, 240, 155),
             );
