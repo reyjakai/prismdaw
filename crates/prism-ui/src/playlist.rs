@@ -1,3 +1,7 @@
+use crate::theme::{
+    self, AMBER, BG_BASE, BG_SURFACE, BG_VOID, BG_WELL, BORDER_DEFAULT, BORDER_SUBTLE, CYAN,
+    EMERALD, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use prism_core::{PlaylistClip, Project};
 use std::time::Instant;
@@ -46,22 +50,20 @@ impl PlaylistState {
         let mut events = Vec::new();
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("PLAYLIST").strong().color(Color32::from_rgb(120, 198, 255)));
-            ui.separator();
+            theme::section_header(ui, "PLAYLIST", CYAN);
+            ui.add_space(4.0);
             ui.label(
-                egui::RichText::new("L-Click: select/place/drag clip  |  R-Click: delete clip  |  Ruler: seek")
-                    .small()
-                    .color(Color32::from_gray(150)),
+                egui::RichText::new("Click/drag clips  •  R-Click delete  •  Ruler seek  •  Ctrl+Wheel zoom")
+                    .size(10.5)
+                    .color(TEXT_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Slider::new(&mut self.pixels_per_beat, 8.0..=120.0)
-                        .show_value(false)
-                        .text("Zoom"),
-                )
-                .on_hover_text("Ctrl+Wheel: Zoom track (H+V)  |  Alt+Wheel: Lane height");
+                theme::studio_hslider(ui, &mut self.pixels_per_beat, 8.0..=120.0, 28.0, CYAN, 76.0)
+                    .on_hover_text("Ctrl+Wheel: Zoom track (H+V)  |  Alt+Wheel: Lane height");
+                ui.label(egui::RichText::new("Zoom").size(10.5).color(TEXT_MUTED));
             });
         });
+        ui.add_space(3.0);
 
         let avail = ui.available_rect_before_wrap();
         let h = (project.tracks.len().max(4) as f32 * self.row_height + 24.0).min(avail.height()).max(115.0);
@@ -178,18 +180,26 @@ impl PlaylistState {
         }
 
         let painter = ui.painter_at(full_rect);
-        painter.rect_filled(full_rect, 0.0, Color32::from_rgb(22, 24, 29));
+        painter.rect_filled(full_rect, 4.0, BG_VOID);
 
         // Ruler + Loop range highlight
         let rp = ui.painter_at(ruler_rect);
-        rp.rect_filled(ruler_rect, 0.0, Color32::from_rgb(31, 34, 41));
+        rp.rect_filled(ruler_rect, 0.0, BG_WELL);
+        rp.line_segment(
+            [ruler_rect.left_bottom(), ruler_rect.right_bottom()],
+            Stroke::new(1.0_f32, BORDER_DEFAULT),
+        );
         if project.loop_enabled {
             let lx0 = beat_to_x(project.loop_start_beat);
             let lx1 = beat_to_x(project.loop_end_beat);
             rp.rect_filled(
                 Rect::from_min_max(Pos2::new(lx0, ruler_rect.min.y), Pos2::new(lx1, ruler_rect.max.y)),
                 0.0,
-                Color32::from_rgba_unmultiplied(245, 140, 60, 48),
+                Color32::from_rgba_unmultiplied(AMBER.r(), AMBER.g(), AMBER.b(), 44),
+            );
+            rp.line_segment(
+                [Pos2::new(lx0, ruler_rect.min.y + 1.0), Pos2::new(lx1, ruler_rect.min.y + 1.0)],
+                Stroke::new(2.0_f32, AMBER),
             );
         }
 
@@ -197,17 +207,32 @@ impl PlaylistState {
         let vis_bars = (body_rect.width() / (ppb * 4.0)).ceil() as i32 + 2;
         let bp = ui.painter_at(body_rect);
 
+        // Subtle alternating bar bands (even/odd bars for effortless visual phrasing!)
         for bar in first_bar..=(first_bar + vis_bars) {
-            let x = beat_to_x((bar * 4) as f64);
-            rp.line_segment([Pos2::new(x, ruler_rect.min.y), Pos2::new(x, ruler_rect.max.y)], Stroke::new(1.0_f32, Color32::from_gray(110)));
+            let x0 = beat_to_x((bar * 4) as f64);
+            let x1 = beat_to_x(((bar + 1) * 4) as f64);
+            if bar % 2 == 1 {
+                bp.rect_filled(
+                    Rect::from_min_max(Pos2::new(x0, body_rect.min.y), Pos2::new(x1, body_rect.max.y)),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 5),
+                );
+            }
+            rp.line_segment(
+                [Pos2::new(x0, ruler_rect.min.y + 3.0), Pos2::new(x0, ruler_rect.max.y)],
+                Stroke::new(1.0_f32, BORDER_DEFAULT),
+            );
             rp.text(
-                Pos2::new(x + 4.0, ruler_rect.min.y + 3.0),
+                Pos2::new(x0 + 5.0, ruler_rect.min.y + 3.0),
                 egui::Align2::LEFT_TOP,
                 format!("{}", bar + 1),
                 egui::FontId::monospace(10.5),
-                Color32::from_gray(195),
+                TEXT_SECONDARY,
             );
-            bp.line_segment([Pos2::new(x, body_rect.min.y), Pos2::new(x, body_rect.max.y)], Stroke::new(0.9_f32, Color32::from_rgb(54, 58, 68)));
+            bp.line_segment(
+                [Pos2::new(x0, body_rect.min.y), Pos2::new(x0, body_rect.max.y)],
+                Stroke::new(0.9_f32, BORDER_SUBTLE),
+            );
         }
 
         // Handle clicks & dragging clips
@@ -302,11 +327,11 @@ impl PlaylistState {
                 break;
             }
             let lane_bg = if ti == active_track_idx {
-                Color32::from_rgb(36, 40, 50)
+                Color32::from_rgba_unmultiplied(BG_SURFACE.r(), BG_SURFACE.g(), BG_SURFACE.b(), 155)
             } else if ti % 2 == 0 {
-                Color32::from_rgb(26, 28, 34)
+                Color32::from_rgba_unmultiplied(BG_BASE.r(), BG_BASE.g(), BG_BASE.b(), 120)
             } else {
-                Color32::from_rgb(30, 32, 39)
+                Color32::from_rgba_unmultiplied(BG_WELL.r(), BG_WELL.g(), BG_WELL.b(), 120)
             };
             bp.rect_filled(
                 Rect::from_min_max(Pos2::new(body_rect.min.x, y0), Pos2::new(body_rect.max.x, y1)),
@@ -315,22 +340,32 @@ impl PlaylistState {
             );
             bp.line_segment(
                 [Pos2::new(body_rect.min.x, y1), Pos2::new(body_rect.max.x, y1)],
-                Stroke::new(0.6_f32, Color32::from_rgb(46, 50, 60)),
+                Stroke::new(0.6_f32, BORDER_SUBTLE),
             );
 
             let base_col = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
             for clip in &track.clips {
                 let x0 = beat_to_x(clip.start_beat);
                 let x1 = beat_to_x(clip.start_beat + clip.length_beats);
-                let crect = Rect::from_min_max(Pos2::new(x0, y0 + 2.0), Pos2::new(x1.max(x0 + 8.0), y1 - 2.0));
+                let crect = Rect::from_min_max(
+                    Pos2::new(x0, y0 + 2.0),
+                    Pos2::new(x1.max(x0 + 8.0), y1 - 2.0),
+                );
                 bp.rect_filled(
                     crect,
-                    3.0,
-                    Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 70),
+                    4.0,
+                    Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 58),
                 );
-                bp.rect_stroke(crect, 3.0, Stroke::new(1.2_f32, base_col), egui::StrokeKind::Inside);
+                // Crisp colored top header accent strip on each clip (FL / Bitwig style!)
+                let header_h = (crect.height() * 0.24).clamp(3.0, 5.0);
+                bp.rect_filled(
+                    Rect::from_min_size(crect.min, Vec2::new(crect.width(), header_h)),
+                    2.0,
+                    Color32::from_rgba_unmultiplied(track.color[0], track.color[1], track.color[2], 195),
+                );
+                bp.rect_stroke(crect, 4.0, Stroke::new(1.1_f32, base_col), egui::StrokeKind::Inside);
 
-                // Mini note preview inside clip!
+                // Mini note preview inside clip
                 if let Some(pat) = project.pattern(clip.pattern_id) {
                     if !pat.notes.is_empty() {
                         let min_p = pat.notes.iter().map(|n| n.pitch).min().unwrap_or(48) as f32;
@@ -342,7 +377,7 @@ impl PlaylistState {
                                 continue;
                             }
                             let norm = (n.pitch as f32 - min_p) / (max_p - min_p);
-                            let ny = crect.max.y - 3.0 - norm * (crect.height() - 6.0);
+                            let ny = crect.max.y - 3.0 - norm * (crect.height() - header_h - 5.0);
                             bp.line_segment(
                                 [Pos2::new(nx0, ny), Pos2::new(nx1.max(nx0 + 2.0), ny)],
                                 Stroke::new(1.8_f32, base_col),
@@ -350,15 +385,18 @@ impl PlaylistState {
                         }
                     }
                     bp.text(
-                        Pos2::new(crect.min.x + 5.0, crect.min.y + 2.0),
+                        Pos2::new(crect.min.x + 6.0, crect.min.y + header_h + 1.0),
                         egui::Align2::LEFT_TOP,
                         &pat.name,
                         egui::FontId::proportional(10.0),
-                        Color32::from_gray(235),
+                        TEXT_PRIMARY,
                     );
                 }
             }
         }
+
+        // Outer crisp frame stroke around Playlist canvas
+        painter.rect_stroke(full_rect, 4.0, Stroke::new(1.0_f32, BORDER_DEFAULT), egui::StrokeKind::Inside);
 
         // Crisp pixel-snapped Playhead (no subpixel shimmer during 60 FPS playback!)
         let ph_x = beat_to_x(playhead_beat).round();
@@ -366,12 +404,12 @@ impl PlaylistState {
             bp.rect_filled(
                 Rect::from_min_max(Pos2::new(ph_x, body_rect.min.y), Pos2::new(ph_x + 2.0, body_rect.max.y)),
                 0.0,
-                Color32::from_rgb(90, 240, 155),
+                EMERALD,
             );
             rp.rect_filled(
                 Rect::from_min_max(Pos2::new(ph_x - 2.0, ruler_rect.max.y - 6.0), Pos2::new(ph_x + 4.0, ruler_rect.max.y)),
                 1.0,
-                Color32::from_rgb(90, 240, 155),
+                EMERALD,
             );
         }
 

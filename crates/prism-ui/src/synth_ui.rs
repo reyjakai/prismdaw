@@ -1,3 +1,7 @@
+use crate::theme::{
+    self, AMBER, BG_SURFACE, BG_VOID, BORDER_DEFAULT, BORDER_SUBTLE, CYAN, EMERALD, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use crate::user_data::is_builtin_preset_name;
 use egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use prism_core::{
@@ -38,8 +42,10 @@ pub fn show_instrument_panel(
 ) -> Vec<SynthUiAction> {
     let mut actions = Vec::new();
 
-    ui.heading(egui::RichText::new(track_name).color(Color32::from_rgb(245, 175, 95)));
-    ui.separator();
+    ui.horizontal(|ui| {
+        theme::section_header(ui, &track_name.to_uppercase(), AMBER);
+    });
+    ui.add_space(4.0);
 
     match instrument {
         InstrumentKind::PrismSynth(params) => {
@@ -258,13 +264,21 @@ fn show_prism_synth_ui(
     actions: &mut Vec<SynthUiAction>,
 ) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("PRISM SYNTH").strong().color(Color32::from_rgb(255, 148, 70)));
-        ui.label(egui::RichText::new("(64-Partial Additive)").small().color(Color32::from_gray(145)));
+        ui.label(egui::RichText::new("PRISM SYNTH").strong().size(12.0).color(AMBER));
+        ui.label(egui::RichText::new("64-Partial Additive").size(10.5).color(TEXT_MUTED));
     });
     if ui
         .add(
-            egui::Button::new(egui::RichText::new("Open Synth Popup (Knobs & Levers)").strong())
-                .fill(Color32::from_rgb(84, 46, 58)),
+            egui::Button::new(
+                egui::RichText::new("Open Synth Rack  (Knobs & Levers)")
+                    .size(11.5)
+                    .strong()
+                    .color(Color32::from_rgb(255, 224, 198)),
+            )
+            .min_size(Vec2::new(ui.available_width(), 24.0))
+            .fill(Color32::from_rgb(86, 40, 56))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(154, 78, 102)))
+            .corner_radius(egui::CornerRadius::same(5)),
         )
         .on_hover_text("Open floating Harmor-style rotary knob & lever GUI with bottom keyboard")
         .clicked()
@@ -360,11 +374,18 @@ fn show_prism_synth_ui(
         actions.push(SynthUiAction::ParamsChanged);
     }
 
-    // Live 64-Partial Harmor Harmonic Spectrum Visualizer!
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 82.0), egui::Sense::hover());
+    // Live 64-Partial Harmor Harmonic Spectrum Visualizer (Obsidian Well + Subtle Grid!)
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 84.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 20, 26));
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 78)), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, 5.0, BG_VOID);
+    for gy in 1..4 {
+        let y = rect.min.y + (gy as f32 / 4.0) * rect.height();
+        painter.line_segment(
+            [Pos2::new(rect.min.x + 2.0, y), Pos2::new(rect.max.x - 2.0, y)],
+            Stroke::new(0.5_f32, BORDER_SUBTLE),
+        );
+    }
+    painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, BORDER_DEFAULT), egui::StrokeKind::Inside);
 
     let phaser_phase = time_sec * p.phaser_rate * std::f32::consts::TAU;
     let spectrum = compute_preview_spectrum(p, phaser_phase);
@@ -448,13 +469,29 @@ fn show_prism_synth_ui(
         egui::CollapsingHeader::new("Spectral Filter")
             .default_open(true)
             .show(ui, |ui| {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut p.filter_cutoff, 80.0..=16000.0)
-                            .logarithmic(true)
-                            .text("Cutoff Hz"),
-                    )
-                    .changed();
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(98.0, 16.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(egui::RichText::new("Cutoff Hz").size(11.0).color(TEXT_SECONDARY));
+                        },
+                    );
+                    let mut log_v = (p.filter_cutoff.clamp(80.0, 16000.0).ln() - 80.0_f32.ln())
+                        / (16000.0_f32.ln() - 80.0_f32.ln());
+                    if theme::studio_hslider(ui, &mut log_v, 0.0..=1.0, 0.71, EMERALD, 108.0).changed() {
+                        p.filter_cutoff = (80.0_f32.ln()
+                            + log_v.clamp(0.0, 1.0) * (16000.0_f32.ln() - 80.0_f32.ln()))
+                        .exp();
+                        changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}", p.filter_cutoff))
+                            .monospace()
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
                 changed |= slider(ui, "Resonance", &mut p.filter_resonance, 0.0..=1.0);
                 changed |= slider(ui, "Env Amt (oct)", &mut p.filter_env_amt, -3.0..=5.0);
                 changed |= slider(ui, "Env Decay (s)", &mut p.filter_decay, 0.02..=2.0);
@@ -559,5 +596,29 @@ fn show_sampler_ui(
 }
 
 fn slider(ui: &mut egui::Ui, label: &str, val: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
-    ui.add(egui::Slider::new(val, range).text(label)).changed()
+    let mut changed = false;
+    let default_val = (*range.start() + *range.end()) * 0.5;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(98.0, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(egui::RichText::new(label).size(11.0).color(TEXT_SECONDARY));
+            },
+        );
+        let resp = theme::studio_hslider(ui, val, range.clone(), default_val, CYAN, 108.0);
+        if resp.changed() {
+            changed = true;
+        }
+        let fmt = if *range.end() >= 100.0 {
+            format!("{:.0}", *val)
+        } else if *range.end() >= 10.0 {
+            format!("{:.1}", *val)
+        } else {
+            format!("{:.2}", *val)
+        };
+        ui.label(egui::RichText::new(fmt).monospace().size(10.0).color(TEXT_MUTED));
+    });
+    let _ = (BG_SURFACE, EMERALD, TEXT_PRIMARY);
+    changed
 }

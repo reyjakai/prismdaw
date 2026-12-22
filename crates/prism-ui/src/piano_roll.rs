@@ -1,3 +1,7 @@
+use crate::theme::{
+    self, AMBER, BG_ELEVATED, BG_SURFACE, BG_VOID, BG_WELL, BORDER_DEFAULT, BORDER_SUBTLE, CYAN,
+    EMERALD, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use prism_core::{Note, Project};
 use std::collections::{HashMap, HashSet};
@@ -227,43 +231,20 @@ impl PianoRollState {
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "Track".into());
 
-        // --- Piano Roll Toolbar (with FL-style Draw / Select / Del / Slice tools!) ---
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(format!("PIANO ROLL · {active_track_name}"))
-                    .strong()
-                    .color(Color32::from_rgb(245, 165, 84)),
-            );
-            ui.separator();
-
-            for t in [
-                PianoRollTool::Draw,
-                PianoRollTool::Select,
-                PianoRollTool::Delete,
-                PianoRollTool::Slice,
-            ] {
-                let active = self.tool == t;
-                let btn = egui::Button::new(
-                    egui::RichText::new(t.label())
-                        .small()
-                        .strong()
-                        .color(if active { Color32::from_rgb(20, 22, 26) } else { Color32::from_gray(220) }),
-                )
-                .fill(if active {
-                    Color32::from_rgb(245, 168, 72)
-                } else {
-                    Color32::from_rgb(44, 48, 58)
-                });
-                if ui.add(btn).on_hover_text(t.shortcut_hint()).clicked() {
-                    self.tool = t;
-                }
-            }
-
-            ui.separator();
-            ui.label("Snap:");
+        // --- Piano Roll Toolbar (responsive 1-row on ultrawide/1440p, clean 2-row on compact widths) ---
+        let compact_toolbar = ui.available_width() < 760.0;
+        let draw_secondary_controls = |ui: &mut egui::Ui,
+                                       snap: &mut SnapGrid,
+                                       ghost_notes: &mut bool,
+                                       show_velocity: &mut bool,
+                                       scale_root: &mut u8,
+                                       scale: &mut ScaleKind,
+                                       want_dup: &mut bool,
+                                       want_clear: &mut bool| {
+            ui.label(egui::RichText::new("Snap").size(10.5).color(TEXT_MUTED));
             egui::ComboBox::from_id_salt("pr_snap")
-                .width(54.0)
-                .selected_text(self.snap.label())
+                .width(50.0)
+                .selected_text(snap.label())
                 .show_ui(ui, |ui| {
                     for s in [
                         SnapGrid::Beat,
@@ -272,27 +253,37 @@ impl PianoRollState {
                         SnapGrid::Eighth,
                         SnapGrid::Free,
                     ] {
-                        ui.selectable_value(&mut self.snap, s, s.label());
+                        ui.selectable_value(snap, s, s.label());
                     }
                 });
 
-            ui.checkbox(&mut self.ghost_notes, "Ghost")
-                .on_hover_text("Show other tracks' notes subtly greyed out behind the active track");
-            ui.checkbox(&mut self.show_velocity, "Vel");
+            theme::pill_toggle(
+                ui,
+                "Ghost",
+                ghost_notes,
+                CYAN,
+                Some("Show other tracks' notes subtly greyed out behind active track"),
+            );
+            theme::pill_toggle(
+                ui,
+                "Vel",
+                show_velocity,
+                EMERALD,
+                Some("Show velocity lane"),
+            );
 
-            ui.separator();
-            ui.label("Scale:");
+            ui.label(egui::RichText::new("Scale").size(10.5).color(TEXT_MUTED));
             egui::ComboBox::from_id_salt("pr_root")
-                .width(38.0)
-                .selected_text(NOTE_NAMES[(self.scale_root % 12) as usize])
+                .width(36.0)
+                .selected_text(NOTE_NAMES[(*scale_root % 12) as usize])
                 .show_ui(ui, |ui| {
                     for r in 0..12u8 {
-                        ui.selectable_value(&mut self.scale_root, r, NOTE_NAMES[r as usize]);
+                        ui.selectable_value(scale_root, r, NOTE_NAMES[r as usize]);
                     }
                 });
             egui::ComboBox::from_id_salt("pr_scale")
-                .width(94.0)
-                .selected_text(self.scale.label())
+                .width(88.0)
+                .selected_text(scale.label())
                 .show_ui(ui, |ui| {
                     for sc in [
                         ScaleKind::Off,
@@ -302,37 +293,110 @@ impl PianoRollState {
                         ScaleKind::PentatonicMinor,
                         ScaleKind::Phrygian,
                     ] {
-                        ui.selectable_value(&mut self.scale, sc, sc.label());
+                        ui.selectable_value(scale, sc, sc.label());
                     }
                 });
 
-            ui.separator();
             if ui
                 .small_button("Dup")
                 .on_hover_text("Duplicate selected/all notes right after (Ctrl+B)")
                 .clicked()
-                && self.duplicate_notes(project, active_pattern_id)
             {
-                events.push(PianoRollEvent::ProjectModified);
+                *want_dup = true;
             }
-            if ui.small_button("Clear").clicked()
-                && let Some(pat) = project.pattern_mut(active_pattern_id)
-            {
-                pat.notes.clear();
-                self.selected_notes.clear();
-                events.push(PianoRollEvent::ProjectModified);
+            if ui.small_button("Clear").clicked() {
+                *want_clear = true;
+            }
+        };
+
+        let mut want_dup = false;
+        let mut want_clear = false;
+
+        ui.horizontal(|ui| {
+            theme::section_header(ui, &format!("PIANO ROLL · {active_track_name}"), AMBER);
+            ui.add_space(4.0);
+
+            // Segmented FL-style tool pill container
+            egui::Frame::NONE
+                .fill(BG_WELL)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(3, 2))
+                .stroke(Stroke::new(0.8_f32, BORDER_DEFAULT))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for t in [
+                            PianoRollTool::Draw,
+                            PianoRollTool::Select,
+                            PianoRollTool::Delete,
+                            PianoRollTool::Slice,
+                        ] {
+                            let active = self.tool == t;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(t.label())
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if active {
+                                        Color32::from_rgb(16, 18, 22)
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                            )
+                            .fill(if active { AMBER } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(4));
+                            if ui.add(btn).on_hover_text(t.shortcut_hint()).clicked() {
+                                self.tool = t;
+                            }
+                        }
+                    });
+                });
+
+            if !compact_toolbar {
+                ui.add_space(3.0);
+                draw_secondary_controls(
+                    ui,
+                    &mut self.snap,
+                    &mut self.ghost_notes,
+                    &mut self.show_velocity,
+                    &mut self.scale_root,
+                    &mut self.scale,
+                    &mut want_dup,
+                    &mut want_clear,
+                );
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().slider_width = 68.0;
-                ui.add(
-                    egui::Slider::new(&mut self.pixels_per_beat, 20.0..=260.0)
-                        .show_value(false)
-                        .text("Zoom"),
-                )
-                .on_hover_text("Ctrl+Wheel: Zoom notes (H+V)  |  Alt+Wheel: Note height");
+                theme::studio_hslider(ui, &mut self.pixels_per_beat, 20.0..=260.0, 64.0, AMBER, 68.0)
+                    .on_hover_text("Ctrl+Wheel: Zoom notes (H+V)  |  Alt+Wheel: Note height");
+                ui.label(egui::RichText::new("Zoom").size(10.5).color(TEXT_MUTED));
             });
         });
+
+        if compact_toolbar {
+            ui.horizontal(|ui| {
+                draw_secondary_controls(
+                    ui,
+                    &mut self.snap,
+                    &mut self.ghost_notes,
+                    &mut self.show_velocity,
+                    &mut self.scale_root,
+                    &mut self.scale,
+                    &mut want_dup,
+                    &mut want_clear,
+                );
+            });
+        }
+
+        if want_dup && self.duplicate_notes(project, active_pattern_id) {
+            events.push(PianoRollEvent::ProjectModified);
+        }
+        if want_clear && let Some(pat) = project.pattern_mut(active_pattern_id) {
+            pat.notes.clear();
+            self.selected_notes.clear();
+            events.push(PianoRollEvent::ProjectModified);
+        }
+        ui.add_space(3.0);
 
         // Keyboard shortcuts (only when no TextEdit has focus)
         if !ui.ctx().wants_keyboard_input() {
@@ -588,7 +652,7 @@ impl PianoRollState {
         }
 
         let painter = ui.painter_at(full_rect);
-        painter.rect_filled(full_rect, 0.0, Color32::from_rgb(24, 26, 30));
+        painter.rect_filled(full_rect, 4.0, BG_VOID);
 
         // --- Coordinate converters ---
         let beat_to_x = |b: f64| -> f32 {
@@ -607,7 +671,11 @@ impl PianoRollState {
 
         // --- Draw Ruler ---
         let ruler_painter = ui.painter_at(ruler_rect);
-        ruler_painter.rect_filled(ruler_rect, 0.0, Color32::from_rgb(32, 35, 42));
+        ruler_painter.rect_filled(ruler_rect, 0.0, BG_WELL);
+        ruler_painter.line_segment(
+            [ruler_rect.left_bottom(), ruler_rect.right_bottom()],
+            Stroke::new(1.0_f32, BORDER_DEFAULT),
+        );
         let first_beat = self.scroll_x_beats.floor().max(0.0) as i32;
         let visible_beats = (grid_rect.width() / self.pixels_per_beat).ceil() as i32 + 2;
         for b in first_beat..=(first_beat + visible_beats) {
@@ -615,26 +683,19 @@ impl PianoRollState {
             let is_bar = b % 4 == 0;
             ruler_painter.line_segment(
                 [
-                    Pos2::new(x, ruler_rect.min.y + if is_bar { 2.0 } else { 12.0 }),
+                    Pos2::new(x, ruler_rect.min.y + if is_bar { 2.0 } else { 13.0 }),
                     Pos2::new(x, ruler_rect.max.y),
                 ],
-                Stroke::new(
-                    1.0_f32,
-                    if is_bar {
-                        Color32::from_gray(145)
-                    } else {
-                        Color32::from_gray(75)
-                    },
-                ),
+                Stroke::new(1.0_f32, if is_bar { BORDER_DEFAULT } else { BORDER_SUBTLE }),
             );
             if is_bar {
                 let bar_num = b / 4 + 1;
                 ruler_painter.text(
-                    Pos2::new(x + 4.0, ruler_rect.min.y + 3.0),
+                    Pos2::new(x + 5.0, ruler_rect.min.y + 4.0),
                     egui::Align2::LEFT_TOP,
                     format!("{bar_num}"),
-                    egui::FontId::monospace(11.0),
-                    Color32::from_gray(200),
+                    egui::FontId::monospace(10.5),
+                    TEXT_SECONDARY,
                 );
             }
         }
@@ -657,17 +718,17 @@ impl PianoRollState {
             let row_bg = if self.scale != ScaleKind::Off {
                 if in_scale {
                     if p % 12 == self.scale_root % 12 {
-                        Color32::from_rgb(45, 48, 60)
+                        Color32::from_rgb(33, 39, 54)
                     } else {
-                        Color32::from_rgb(36, 39, 47)
+                        Color32::from_rgb(26, 30, 41)
                     }
                 } else {
-                    Color32::from_rgb(24, 26, 31)
+                    Color32::from_rgb(17, 20, 27)
                 }
             } else if black {
-                Color32::from_rgb(28, 30, 36)
+                Color32::from_rgb(20, 23, 31)
             } else {
-                Color32::from_rgb(35, 38, 45)
+                Color32::from_rgb(26, 30, 40)
             };
 
             grid_painter.rect_filled(
@@ -680,26 +741,43 @@ impl PianoRollState {
                 Stroke::new(
                     if p % 12 == 0 { 1.1_f32 } else { 0.5_f32 },
                     if p % 12 == 0 {
-                        Color32::from_rgb(68, 72, 86)
+                        BORDER_DEFAULT
                     } else {
-                        Color32::from_rgb(44, 47, 56)
+                        Color32::from_rgb(33, 38, 50)
                     },
                 ),
             );
 
-            // Piano key
+            // Sculpted 3D-shaded Piano Key
             let key_color = if self.active_key_preview == Some(p) {
-                Color32::from_rgb(245, 140, 65)
+                AMBER
             } else if black {
-                Color32::from_rgb(38, 40, 46)
+                Color32::from_rgb(24, 27, 36)
             } else {
-                Color32::from_rgb(218, 220, 226)
+                Color32::from_rgb(222, 226, 234)
             };
             let key_rect = Rect::from_min_max(
                 Pos2::new(keys_rect.min.x, y0),
                 Pos2::new(keys_rect.max.x - 1.0, y1 - 0.5),
             );
-            keys_painter.rect_filled(key_rect, 1.0, key_color);
+            keys_painter.rect_filled(key_rect, 1.5, key_color);
+            if black {
+                // Subtle raised bevel on black keys
+                keys_painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(key_rect.min.x + 1.0, key_rect.min.y + 1.0),
+                        Pos2::new(key_rect.max.x - 10.0, key_rect.max.y - 1.0),
+                    ),
+                    1.0,
+                    Color32::from_rgb(36, 40, 52),
+                );
+            } else {
+                // Subtle right-edge shadow separating keyboard from grid
+                keys_painter.line_segment(
+                    [Pos2::new(key_rect.max.x - 1.0, y0), Pos2::new(key_rect.max.x - 1.0, y1)],
+                    Stroke::new(1.5_f32, Color32::from_rgb(165, 172, 188)),
+                );
+            }
             if p % 12 == 0 || self.row_height >= 16.0 {
                 let oct = (p as i32 / 12) - 1;
                 let label = format!("{}{}", NOTE_NAMES[(p % 12) as usize], oct);
@@ -709,9 +787,11 @@ impl PianoRollState {
                     label,
                     egui::FontId::monospace(9.5),
                     if black {
-                        Color32::from_gray(165)
+                        TEXT_MUTED
+                    } else if p % 12 == 0 {
+                        Color32::from_rgb(20, 24, 34)
                     } else {
-                        Color32::from_gray(42)
+                        Color32::from_rgb(66, 72, 86)
                     },
                 );
             }
@@ -1193,7 +1273,7 @@ impl PianoRollState {
             }
         }
 
-        // --- Render Active Pattern Notes ---
+        // --- Render Sculpted Active Pattern Notes ---
         if let Some(pat) = project.pattern(active_pattern_id) {
             for n in &pat.notes {
                 let x0 = beat_to_x(n.start_beat);
@@ -1208,9 +1288,9 @@ impl PianoRollState {
                     continue;
                 }
                 let selected = self.selected_notes.contains(&n.id);
-                let vel_boost = 0.55 + 0.45 * n.velocity;
+                let vel_boost = 0.62 + 0.38 * n.velocity;
                 let fill = if selected {
-                    Color32::from_rgb(255, 130, 96)
+                    Color32::from_rgb(255, 134, 96)
                 } else {
                     Color32::from_rgb(
                         (track_color.r() as f32 * vel_boost) as u8,
@@ -1220,15 +1300,25 @@ impl PianoRollState {
                 };
                 let rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
                 grid_painter.rect_filled(rect, 3.0, fill);
+                // Crisp top specular highlight bevel on every note!
+                if rect.width() > 6.0 {
+                    grid_painter.line_segment(
+                        [
+                            Pos2::new(rect.min.x + 2.0, rect.min.y + 1.0),
+                            Pos2::new(rect.max.x - 2.0, rect.min.y + 1.0),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 85)),
+                    );
+                }
                 grid_painter.rect_stroke(
                     rect,
                     3.0,
                     Stroke::new(
-                        if selected { 1.8_f32 } else { 0.8_f32 },
+                        if selected { 1.8_f32 } else { 0.9_f32 },
                         if selected {
                             Color32::WHITE
                         } else {
-                            Color32::from_rgba_unmultiplied(15, 18, 22, 190)
+                            Color32::from_rgba_unmultiplied(10, 12, 18, 210)
                         },
                     ),
                     egui::StrokeKind::Inside,
@@ -1238,11 +1328,11 @@ impl PianoRollState {
                     let txt = format!("{}{}", NOTE_NAMES[(n.pitch % 12) as usize], oct);
                     let font_sz = (self.row_height * 0.56).clamp(9.0, 13.0);
                     grid_painter.text(
-                        Pos2::new(rect.min.x + 4.0, rect.center().y),
+                        Pos2::new(rect.min.x + 4.5, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         txt,
                         egui::FontId::monospace(font_sz),
-                        Color32::from_rgb(20, 22, 26),
+                        Color32::from_rgb(16, 18, 24),
                     );
                 }
             }
@@ -1312,18 +1402,19 @@ impl PianoRollState {
             }
 
             let vp = ui.painter_at(vel_rect);
-            vp.rect_filled(vel_rect, 0.0, Color32::from_rgb(20, 22, 26));
+            vp.rect_filled(vel_rect, 0.0, BG_WELL);
             vp.line_segment(
                 [vel_rect.left_top(), vel_rect.right_top()],
-                Stroke::new(1.0_f32, Color32::from_gray(65)),
+                Stroke::new(1.0_f32, BORDER_DEFAULT),
             );
             painter.text(
                 Pos2::new(avail.min.x + 6.0, vel_rect.min.y + 6.0),
                 egui::Align2::LEFT_TOP,
                 "Velocity",
-                egui::FontId::proportional(10.5),
-                Color32::from_gray(140),
+                egui::FontId::proportional(10.0),
+                TEXT_MUTED,
             );
+            let _ = (BG_ELEVATED, BG_SURFACE, TEXT_PRIMARY);
 
             if let Some(pat) = project.pattern(active_pattern_id) {
                 for n in &pat.notes {

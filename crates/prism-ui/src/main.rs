@@ -6,9 +6,9 @@ mod playlist;
 mod sw_renderer;
 mod synth_popup;
 mod synth_ui;
+mod theme;
 mod user_data;
 
-use egui::Color32;
 use softbuffer::{Context as SoftContext, Surface as SoftSurface};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -104,7 +104,7 @@ impl WindowRunner {
                     size.width as usize,
                     size.height as usize,
                     full_output.pixels_per_point,
-                    Color32::from_rgb(24, 26, 30),
+                    theme::BG_BASE,
                     &clipped_primitives,
                 );
                 let _ = buffer.present();
@@ -288,7 +288,7 @@ mod tests {
             renderer.update_textures(&out.textures_delta);
             let prims = ctx.tessellate(out.shapes, 1.0);
             let t0 = Instant::now();
-            renderer.render(&mut fb, w, h, 1.0, Color32::from_rgb(24, 26, 30), &prims);
+            renderer.render(&mut fb, w, h, 1.0, theme::BG_BASE, &prims);
             last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         }
 
@@ -324,7 +324,7 @@ mod tests {
             let out = ctx.run(raw, |c| app.ui(c));
             renderer.update_textures(&out.textures_delta);
             let prims = ctx.tessellate(out.shapes, 1.0);
-            renderer.render(&mut fb, w, h, 1.0, Color32::from_rgb(24, 26, 30), &prims);
+            renderer.render(&mut fb, w, h, 1.0, theme::BG_BASE, &prims);
         }
 
         write_ppm(std::env::temp_dir().join("prismdaw_sw_frame.ppm"), &fb);

@@ -1,5 +1,6 @@
+use crate::theme::{self, AMBER, BG_WELL, BORDER_SUBTLE, CYAN, EMERALD, GOLD, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, VIOLET};
 use crate::user_data::{default_kit_roots, default_project_roots, default_sample_roots};
-use egui::{self, Color32, Sense};
+use egui::{self, Color32, CornerRadius, Sense, Stroke, Vec2};
 use prism_core::{BuiltinDrum, PrismSynthParams};
 use std::path::{Path, PathBuf};
 
@@ -145,11 +146,7 @@ impl BrowserState {
 
         // Header bar: BROWSER + Add Folder
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("BROWSER")
-                    .strong()
-                    .color(Color32::from_rgb(245, 185, 95)),
-            );
+            theme::section_header(ui, "BROWSER", AMBER);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("+ Folder")
@@ -162,18 +159,27 @@ impl BrowserState {
             });
         });
 
-        // Search filter bar
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search files, samples, presets...")
-                    .desired_width(ui.available_width() - 22.0),
-            );
-            if !self.search.is_empty() && ui.small_button("×").clicked() {
-                self.search.clear();
-            }
-        });
-        ui.separator();
+        ui.add_space(2.0);
+        // Recessed Search Well
+        egui::Frame::NONE
+            .fill(BG_WELL)
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .stroke(Stroke::new(0.8_f32, BORDER_SUBTLE))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .frame(false)
+                            .hint_text("Search projects, kits, samples...")
+                            .desired_width((ui.available_width() - 18.0).max(60.0)),
+                    );
+                    if !self.search.is_empty() && ui.small_button("×").clicked() {
+                        self.search.clear();
+                    }
+                });
+            });
+        ui.add_space(4.0);
 
         let query = self.search.trim().to_lowercase();
         let searching = !query.is_empty();
@@ -195,7 +201,8 @@ impl BrowserState {
                     egui::CollapsingHeader::new(
                         egui::RichText::new("Example Songs")
                             .strong()
-                            .color(Color32::from_rgb(130, 215, 255)),
+                            .size(11.5)
+                            .color(CYAN),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -230,7 +237,8 @@ impl BrowserState {
                     egui::CollapsingHeader::new(
                         egui::RichText::new("Built-in Drums")
                             .strong()
-                            .color(Color32::from_rgb(245, 168, 92)),
+                            .size(11.5)
+                            .color(AMBER),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -306,7 +314,8 @@ impl BrowserState {
                     egui::CollapsingHeader::new(
                         egui::RichText::new("Synth Presets")
                             .strong()
-                            .color(Color32::from_rgb(225, 138, 228)),
+                            .size(11.5)
+                            .color(VIOLET),
                     )
                     .default_open(searching || !matching_user.is_empty())
                     .show(ui, |ui| {
@@ -386,7 +395,8 @@ impl BrowserState {
                     egui::CollapsingHeader::new(
                         egui::RichText::new("Captured Kits (.prismkit)")
                             .strong()
-                            .color(Color32::from_rgb(130, 232, 185)),
+                            .size(11.5)
+                            .color(EMERALD),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -414,7 +424,8 @@ impl BrowserState {
                     egui::CollapsingHeader::new(
                         egui::RichText::new("Projects")
                             .strong()
-                            .color(Color32::from_rgb(122, 232, 168)),
+                            .size(11.5)
+                            .color(EMERALD),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -441,7 +452,8 @@ impl BrowserState {
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Samples & Folders")
                         .strong()
-                        .color(Color32::from_rgb(245, 208, 102)),
+                        .size(11.5)
+                        .color(GOLD),
                 )
                 .default_open(true)
                 .show(ui, |ui| {
@@ -451,9 +463,10 @@ impl BrowserState {
                                 "Click '+ Folder' above to pin your samples or Lyria drum kits.",
                             )
                             .small()
-                            .color(Color32::from_gray(150)),
+                            .color(TEXT_MUTED),
                         );
                     }
+                    let _ = (TEXT_PRIMARY, TEXT_SECONDARY, Vec2::ZERO);
                     for root in &self.custom_roots {
                         if !searching || nodes_match(&root.nodes, &query) {
                             ui.horizontal(|ui| {

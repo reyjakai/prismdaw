@@ -4,6 +4,10 @@ use crate::piano_roll::{PianoRollEvent, PianoRollState};
 use crate::playlist::{PlaylistEvent, PlaylistState};
 use crate::synth_popup::{SynthPopupEvent, show_prism_synth_popup};
 use crate::synth_ui::{SynthUiAction, show_instrument_panel};
+use crate::theme::{
+    self, AMBER, BG_BASE, BG_ELEVATED, BG_PANEL, BG_SURFACE, BG_WELL, BORDER_DEFAULT,
+    BORDER_SUBTLE, CYAN, EMERALD, GOLD, ROSE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use crate::user_data::{
     AppConfig, delete_user_preset, load_user_presets, save_user_preset, user_kits_dir,
 };
@@ -209,11 +213,8 @@ pub struct PrismApp {
 
 impl PrismApp {
     pub fn new(ctx: &egui::Context) -> Self {
-        // Dark studio theme
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(28, 30, 36);
-        visuals.window_fill = Color32::from_rgb(32, 35, 42);
-        ctx.set_visuals(visuals);
+        // Apply unified Prism Obsidian Studio design system
+        theme::apply_studio_theme(ctx);
 
         let config = AppConfig::load();
         let browser = BrowserState::new(&config.browser_folders);
@@ -1174,7 +1175,14 @@ impl PrismApp {
         }
 
         // --- TOP FL-STYLE MENU BAR (File / Add / View) ---
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+        egui::TopBottomPanel::top("menu_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_BASE)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New Project  (Ctrl+N)").clicked() {
@@ -1303,136 +1311,204 @@ impl PrismApp {
             });
         });
 
-        // --- TOP TRANSPORT BAR ---
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("PRISMDAW")
-                        .strong()
-                        .size(15.0)
-                        .color(Color32::from_rgb(255, 148, 70)),
-                );
-                ui.separator();
+        // --- TOP STUDIO TRANSPORT DECK ---
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    theme::draw_prism_brand(ui);
+                    ui.add_space(6.0);
 
-                // Transport buttons
-                let play_label = if playing { "⏸ Pause" } else { "▶ Play" };
-                let play_btn = egui::Button::new(play_label).fill(if playing {
-                    Color32::from_rgb(45, 130, 82)
-                } else {
-                    Color32::from_rgb(52, 56, 66)
-                });
-                if ui.add(play_btn).clicked() {
-                    self.engine.send(AudioCommand::SetPlaying(!playing));
-                }
-                if ui.button("⏹ Stop").clicked() {
-                    self.engine.send(AudioCommand::StopAndRewind);
-                }
+                    // Transport Controls Capsule
+                    let mut proj_dirty = false;
+                    egui::Frame::NONE
+                        .fill(BG_SURFACE)
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_DEFAULT))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let play_txt = if playing { "PAUSE" } else { "PLAY" };
+                                let play_btn = egui::Button::new(
+                                    egui::RichText::new(play_txt).size(11.0).strong().color(
+                                        if playing {
+                                            Color32::from_rgb(12, 16, 20)
+                                        } else {
+                                            TEXT_PRIMARY
+                                        },
+                                    ),
+                                )
+                                .fill(if playing { EMERALD } else { BG_ELEVATED })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if playing { EMERALD } else { BORDER_DEFAULT },
+                                ))
+                                .corner_radius(egui::CornerRadius::same(5));
+                                if ui.add(play_btn).on_hover_text("Play / Pause (Space)").clicked() {
+                                    self.engine.send(AudioCommand::SetPlaying(!playing));
+                                }
 
-                // Loop toggle + end beat
-                let mut proj_dirty = false;
-                proj_dirty |= ui.checkbox(&mut self.project.loop_enabled, "Loop").changed();
-                if self.project.loop_enabled {
-                    ui.label("Bars:");
-                    let mut bars = (self.project.loop_end_beat / 4.0).round().max(1.0) as i32;
-                    if ui.add(egui::DragValue::new(&mut bars).range(1..=512)).changed() {
-                        self.project.loop_end_beat = bars as f64 * 4.0;
-                        proj_dirty = true;
-                    }
-                }
+                                let stop_btn = egui::Button::new(
+                                    egui::RichText::new("STOP")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .fill(BG_ELEVATED)
+                                .stroke(egui::Stroke::new(1.0_f32, BORDER_DEFAULT))
+                                .corner_radius(egui::CornerRadius::same(5));
+                                if ui.add(stop_btn).on_hover_text("Stop & rewind to bar 1").clicked() {
+                                    self.engine.send(AudioCommand::StopAndRewind);
+                                }
 
-                ui.separator();
-                ui.label("BPM:");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.project.bpm)
-                            .speed(0.5)
-                            .range(20.0..=522.0)
-                            .fixed_decimals(1),
-                    )
-                    .changed()
-                {
-                    proj_dirty = true;
-                }
+                                proj_dirty |= theme::pill_toggle(
+                                    ui,
+                                    "LOOP",
+                                    &mut self.project.loop_enabled,
+                                    AMBER,
+                                    Some("Toggle loop playback"),
+                                );
+                                if self.project.loop_enabled {
+                                    ui.label(
+                                        egui::RichText::new("Bars")
+                                            .size(10.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let mut bars =
+                                        (self.project.loop_end_beat / 4.0).round().max(1.0) as i32;
+                                    if ui
+                                        .add(egui::DragValue::new(&mut bars).range(1..=512))
+                                        .changed()
+                                    {
+                                        self.project.loop_end_beat = bars as f64 * 4.0;
+                                        proj_dirty = true;
+                                    }
+                                }
+                            });
+                        });
 
-                // Bar:Beat clock
-                let bar = (playhead_beat / 4.0).floor() as i32 + 1;
-                let beat = (playhead_beat % 4.0).floor() as i32 + 1;
-                let sub = ((playhead_beat.fract() * 4.0).floor() as i32) + 1;
-                ui.label(
-                    egui::RichText::new(format!("{bar:02}:{beat}:{sub}"))
-                        .monospace()
-                        .size(14.0)
-                        .color(Color32::from_rgb(120, 240, 170)),
-                );
+                    ui.add_space(4.0);
 
-                // Compact Stereo Master Meter
-                let (m_rect, _) = ui.allocate_exact_size(Vec2::new(66.0, 16.0), egui::Sense::hover());
-                let mp = ui.painter_at(m_rect);
-                mp.rect_filled(m_rect, 2.0, Color32::from_rgb(18, 20, 24));
-                let draw_bar = |y0: f32, y1: f32, v: f32| {
-                    let w = v.clamp(0.0, 1.0) * (m_rect.width() - 2.0);
-                    let col = if v > 0.90 {
-                        Color32::from_rgb(245, 70, 70)
-                    } else if v > 0.70 {
-                        Color32::from_rgb(245, 195, 65)
-                    } else {
-                        Color32::from_rgb(80, 225, 130)
-                    };
-                    mp.rect_filled(
-                        Rect::from_min_max(
-                            egui::pos2(m_rect.min.x + 1.0, y0),
-                            egui::pos2(m_rect.min.x + 1.0 + w, y1),
-                        ),
-                        1.0,
-                        col,
-                    );
-                };
-                draw_bar(m_rect.min.y + 2.0, m_rect.center().y - 1.0, peak_l);
-                draw_bar(m_rect.center().y + 1.0, m_rect.max.y - 2.0, peak_r);
+                    // Recessed Hardware LCD Deck (BPM + Bar:Beat:Sub + Segmented LED Stereo VU)
+                    egui::Frame::NONE
+                        .fill(BG_WELL)
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_DEFAULT))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    egui::RichText::new("BPM")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.project.bpm)
+                                            .speed(0.5)
+                                            .range(20.0..=522.0)
+                                            .fixed_decimals(1),
+                                    )
+                                    .changed()
+                                {
+                                    proj_dirty = true;
+                                }
 
-                ui.separator();
-                let mut vst_mode_changed = false;
-                egui::ComboBox::from_id_salt("global_vst_mode")
-                    .width(120.0)
-                    .selected_text(self.project.global_vst_mode.label())
-                    .show_ui(ui, |ui| {
-                        for m in [
-                            GlobalVstOverride::PerTrack,
-                            GlobalVstOverride::ForceNativeVst3,
-                            GlobalVstOverride::ForcePortableKit,
-                        ] {
-                            if ui
-                                .selectable_value(&mut self.project.global_vst_mode, m, m.label())
-                                .changed()
-                            {
-                                vst_mode_changed = true;
+                                let bar = (playhead_beat / 4.0).floor() as i32 + 1;
+                                let beat = (playhead_beat % 4.0).floor() as i32 + 1;
+                                let sub = ((playhead_beat.fract() * 4.0).floor() as i32) + 1;
+                                ui.label(
+                                    egui::RichText::new(format!("{bar:02}:{beat}:{sub}"))
+                                        .monospace()
+                                        .strong()
+                                        .size(15.0)
+                                        .color(if playing { EMERALD } else { CYAN }),
+                                );
+
+                                theme::segmented_vu_meter(
+                                    ui,
+                                    peak_l,
+                                    peak_r,
+                                    Vec2::new(82.0, 16.0),
+                                    true,
+                                );
+                            });
+                        });
+
+                    ui.add_space(4.0);
+                    let mut vst_mode_changed = false;
+                    egui::ComboBox::from_id_salt("global_vst_mode")
+                        .width(116.0)
+                        .selected_text(self.project.global_vst_mode.label())
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                GlobalVstOverride::PerTrack,
+                                GlobalVstOverride::ForceNativeVst3,
+                                GlobalVstOverride::ForcePortableKit,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.project.global_vst_mode, m, m.label())
+                                    .changed()
+                                {
+                                    vst_mode_changed = true;
+                                }
                             }
+                        });
+                    if vst_mode_changed {
+                        proj_dirty = true;
+                        self.reload_all_vst_tracks();
+                    }
+
+                    // Right-side Illuminated Panel Toggle Pills
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let mut view_changed = false;
+                        view_changed |= theme::pill_toggle(
+                            ui,
+                            "Mixer",
+                            &mut self.show_mixer,
+                            EMERALD,
+                            Some("Toggle bottom Mixer Console"),
+                        );
+                        view_changed |= theme::pill_toggle(
+                            ui,
+                            "Playlist",
+                            &mut self.show_playlist,
+                            CYAN,
+                            Some("Toggle Playlist arrangement view"),
+                        );
+                        view_changed |= theme::pill_toggle(
+                            ui,
+                            "Browser",
+                            &mut self.show_browser,
+                            AMBER,
+                            Some("Toggle FL-style left Browser sidebar"),
+                        );
+                        theme::pill_toggle(
+                            ui,
+                            "Follow",
+                            &mut self.follow_playhead,
+                            GOLD,
+                            Some("Auto-scroll Piano Roll & Playlist to follow playhead (auto-untethers when you scroll)"),
+                        );
+                        if view_changed {
+                            self.persist_config();
                         }
                     });
-                if vst_mode_changed {
-                    proj_dirty = true;
-                    self.reload_all_vst_tracks();
-                }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut view_changed = false;
-                    view_changed |= ui.checkbox(&mut self.show_mixer, "Mixer").changed();
-                    view_changed |= ui.checkbox(&mut self.show_playlist, "Playlist").changed();
-                    view_changed |= ui.checkbox(&mut self.show_browser, "Browser").changed();
-                    ui.checkbox(&mut self.follow_playhead, "Follow")
-                        .on_hover_text("Auto-scroll Piano Roll & Playlist to follow playhead (FL-style)");
-                    if view_changed {
-                        self.persist_config();
+                    if proj_dirty {
+                        self.sync_project();
                     }
                 });
-
-                if proj_dirty {
-                    self.sync_project();
-                }
             });
-            ui.add_space(2.0);
-        });
 
         // Refresh RAM telemetry once per second
         if self.last_ram_poll.elapsed().as_secs_f32() >= 1.0 {
@@ -1441,32 +1517,65 @@ impl PrismApp {
         }
 
         // --- BOTTOM STATUS BAR ---
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status_text).small().color(Color32::from_gray(190)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let bf = self.engine.buffer_frames();
-                    let audio_info = if bf > 0 {
-                        let ms = (bf as f32 / self.engine.sample_rate.max(1.0)) * 1000.0;
-                        format!("{:.0} Hz | {} frames ({:.1} ms)", self.engine.sample_rate, bf, ms)
-                    } else {
-                        format!("{:.0} Hz", self.engine.sample_rate)
-                    };
-                    let ram_info = match self.cached_ram_mb {
-                        Some(mb) => format!("RAM: {mb:.1} MB  |  {audio_info}"),
-                        None => audio_info,
-                    };
-                    ui.label(egui::RichText::new(ram_info).small().monospace().color(Color32::from_gray(155)));
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_BASE)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        3.2,
+                        if playing { EMERALD } else { AMBER },
+                    );
+                    ui.label(
+                        egui::RichText::new(&self.status_text)
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let bf = self.engine.buffer_frames();
+                        let audio_info = if bf > 0 {
+                            let ms = (bf as f32 / self.engine.sample_rate.max(1.0)) * 1000.0;
+                            format!(
+                                "{:.1} kHz  •  {} smp ({:.1} ms)",
+                                self.engine.sample_rate / 1000.0,
+                                bf,
+                                ms
+                            )
+                        } else {
+                            format!("{:.1} kHz", self.engine.sample_rate / 1000.0)
+                        };
+                        let ram_info = match self.cached_ram_mb {
+                            Some(mb) => format!("RAM {mb:.1} MB  •  {audio_info}"),
+                            None => audio_info,
+                        };
+                        ui.label(
+                            egui::RichText::new(ram_info)
+                                .size(10.5)
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                    });
                 });
             });
-        });
 
         // --- BOTTOM MIXER CONSOLE (Per-track faders, meters, pan, M/S + Master) ---
         if self.show_mixer {
             egui::TopBottomPanel::bottom("mixer_panel")
                 .resizable(true)
-                .default_height(198.0)
-                .height_range(172.0..=260.0)
+                .default_height(216.0)
+                .height_range(196.0..=275.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                )
                 .show(ctx, |ui| {
                     self.ensure_valid_selection();
                     let events = show_mixer_panel(
@@ -1494,6 +1603,12 @@ impl PrismApp {
                 .resizable(true)
                 .default_width(214.0)
                 .width_range(175.0..=340.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::symmetric(8, 8))
+                        .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+                )
                 .show(ctx, |ui| {
                     let browser_actions = self.browser.show(ui, &self.user_presets);
                     for act in browser_actions {
@@ -1636,23 +1751,31 @@ impl PrismApp {
         // --- LEFT TRACKS / CHANNEL RACK PANEL ---
         egui::SidePanel::left("tracks_panel")
             .resizable(true)
-            .default_width(264.0)
-            .width_range(235.0..=390.0)
+            .default_width(270.0)
+            .width_range(240.0..=395.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_BASE)
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("TRACKS").strong());
-                    ui.add_space(4.0);
-                    if ui.small_button("+Synth").clicked() {
-                        self.add_track(false);
-                    }
-                    if ui.small_button("+Drum").clicked() {
-                        self.add_track(true);
-                    }
-                    if ui.small_button("+VST").clicked() {
-                        self.add_vst_track();
-                    }
+                    theme::section_header(ui, "TRACKS", CYAN);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if ui.small_button("+VST").on_hover_text("Add VST3 / VST2 track").clicked() {
+                            self.add_vst_track();
+                        }
+                        if ui.small_button("+Drum").on_hover_text("Add Sampler / Drum track").clicked() {
+                            self.add_track(true);
+                        }
+                        if ui.small_button("+Synth").on_hover_text("Add PrismSynth track").clicked() {
+                            self.add_track(false);
+                        }
+                    });
                 });
-                ui.separator();
+                ui.add_space(4.0);
 
                 let mut track_to_select: Option<usize> = None;
                 let mut track_to_delete: Option<usize> = None;
@@ -1697,28 +1820,27 @@ impl PrismApp {
                         };
 
                         let mut inner_ctrl_used = false;
-                        let frame_bg = if selected {
-                            Color32::from_rgb(46, 53, 68)
-                        } else {
-                            Color32::from_rgb(33, 36, 43)
-                        };
+                        let frame_bg = if selected { BG_ELEVATED } else { BG_SURFACE };
+                        let (pk_l, pk_r) = self.engine.track_peaks(idx);
+                        let peak_lvl = pk_l.max(pk_r).clamp(0.0, 1.0);
 
                         let frame_resp = egui::Frame::NONE
                             .fill(frame_bg)
-                            .corner_radius(5.0)
+                            .corner_radius(egui::CornerRadius::same(6))
                             .inner_margin(egui::Margin::symmetric(8, 7))
                             .stroke(egui::Stroke::new(
-                                if selected { 1.8_f32 } else { 0.8_f32 },
-                                if selected { border_col } else { Color32::from_gray(55) },
+                                if selected { 1.5_f32 } else { 0.9_f32 },
+                                if selected { border_col } else { BORDER_DEFAULT },
                             ))
                             .show(ui, |ui| {
                                 ui.set_min_width(inner_w);
                                 ui.set_max_width(inner_w);
 
-                                // Row 1: Color indicator + Track name + GUI / M / S / × buttons
+                                // Row 1: Color accent pip + Track name + GUI / M / S / × LED pads
                                 ui.horizontal(|ui| {
-                                    let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 16.0), egui::Sense::hover());
-                                    ui.painter().rect_filled(dot, 2.0, border_col);
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (dot, _) = ui.allocate_exact_size(Vec2::new(5.0, 16.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(dot, 2.5, border_col);
 
                                     if self.renaming_track_id == Some(tid) {
                                         inner_ctrl_used = true;
@@ -1737,7 +1859,7 @@ impl PrismApp {
                                             cancel_rename = true;
                                         }
                                     } else {
-                                        let name_w = (inner_w - if has_gui_btn { 126.0 } else { 92.0 }).max(80.0);
+                                        let name_w = (inner_w - if has_gui_btn { 122.0 } else { 88.0 }).max(78.0);
                                         let name_resp = ui
                                             .allocate_ui_with_layout(
                                                 Vec2::new(name_w, 18.0),
@@ -1747,10 +1869,11 @@ impl PrismApp {
                                                         egui::Label::new(
                                                             egui::RichText::new(&track.name)
                                                                 .strong()
+                                                                .size(12.0)
                                                                 .color(if selected {
                                                                     Color32::WHITE
                                                                 } else {
-                                                                    Color32::from_gray(220)
+                                                                    TEXT_PRIMARY
                                                                 }),
                                                         )
                                                         .truncate()
@@ -1785,7 +1908,9 @@ impl PrismApp {
                                     }
 
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let del_r = ui.small_button("×").on_hover_text("Delete track");
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let del_r = theme::led_pad(ui, "×", false, ROSE, Vec2::new(18.0, 17.0))
+                                            .on_hover_text("Delete track");
                                         if del_r.hovered() || del_r.clicked() {
                                             inner_ctrl_used = true;
                                         }
@@ -1793,12 +1918,8 @@ impl PrismApp {
                                             track_to_delete = Some(idx);
                                         }
 
-                                        let solo_btn = egui::Button::new("S").fill(if track.solo {
-                                            Color32::from_rgb(215, 165, 45)
-                                        } else {
-                                            Color32::from_rgb(48, 52, 62)
-                                        });
-                                        let solo_r = ui.add(solo_btn).on_hover_text("Solo track");
+                                        let solo_r = theme::led_pad(ui, "S", track.solo, GOLD, Vec2::new(19.0, 17.0))
+                                            .on_hover_text("Solo track");
                                         if solo_r.hovered() || solo_r.clicked() {
                                             inner_ctrl_used = true;
                                         }
@@ -1807,12 +1928,8 @@ impl PrismApp {
                                             dirty = true;
                                         }
 
-                                        let mute_btn = egui::Button::new("M").fill(if track.mute {
-                                            Color32::from_rgb(195, 58, 58)
-                                        } else {
-                                            Color32::from_rgb(48, 52, 62)
-                                        });
-                                        let mute_r = ui.add(mute_btn).on_hover_text("Mute track");
+                                        let mute_r = theme::led_pad(ui, "M", track.mute, ROSE, Vec2::new(19.0, 17.0))
+                                            .on_hover_text("Mute track");
                                         if mute_r.hovered() || mute_r.clicked() {
                                             inner_ctrl_used = true;
                                         }
@@ -1822,18 +1939,29 @@ impl PrismApp {
                                         }
 
                                         if is_vst {
-                                            let gui_btn = egui::Button::new(
-                                                egui::RichText::new("GUI").small().strong(),
-                                            )
-                                            .fill(if editor_open {
-                                                Color32::from_rgb(46, 138, 92)
-                                            } else if editor_ready {
-                                                Color32::from_rgb(56, 114, 175)
-                                            } else {
-                                                Color32::from_rgb(45, 48, 56)
-                                            });
                                             let gui_r = ui
-                                                .add_enabled(editor_ready, gui_btn)
+                                                .add_enabled(
+                                                    editor_ready,
+                                                    egui::Button::new(
+                                                        egui::RichText::new("GUI")
+                                                            .size(9.5)
+                                                            .strong()
+                                                            .color(if editor_open {
+                                                                Color32::from_rgb(12, 16, 20)
+                                                            } else {
+                                                                TEXT_PRIMARY
+                                                            }),
+                                                    )
+                                                    .min_size(Vec2::new(30.0, 17.0))
+                                                    .fill(if editor_open {
+                                                        EMERALD
+                                                    } else if editor_ready {
+                                                        Color32::from_rgb(44, 96, 148)
+                                                    } else {
+                                                        BG_SURFACE
+                                                    })
+                                                    .corner_radius(egui::CornerRadius::same(4)),
+                                                )
                                                 .on_hover_text("Open native VST plugin window");
                                             if gui_r.hovered() || gui_r.clicked() {
                                                 inner_ctrl_used = true;
@@ -1843,17 +1971,14 @@ impl PrismApp {
                                                 track_to_open_gui = Some(tid);
                                             }
                                         } else if is_synth {
-                                            let gui_btn = egui::Button::new(
-                                                egui::RichText::new("GUI").small().strong(),
+                                            let gui_r = theme::led_pad(
+                                                ui,
+                                                "GUI",
+                                                synth_popup_open,
+                                                AMBER,
+                                                Vec2::new(30.0, 17.0),
                                             )
-                                            .fill(if synth_popup_open {
-                                                Color32::from_rgb(138, 66, 86)
-                                            } else {
-                                                Color32::from_rgb(84, 46, 58)
-                                            });
-                                            let gui_r = ui
-                                                .add(gui_btn)
-                                                .on_hover_text("Open floating PrismSynth knob & lever GUI");
+                                            .on_hover_text("Open floating PrismSynth knob & lever GUI");
                                             if gui_r.hovered() || gui_r.clicked() {
                                                 inner_ctrl_used = true;
                                             }
@@ -1865,15 +1990,16 @@ impl PrismApp {
                                     });
                                 });
 
-                                ui.add_space(3.0);
+                                ui.add_space(4.0);
 
-                                // Row 2: Instrument badge + Vol & Pan controls
+                                // Row 2: Instrument badge + Sculpted Volume bar + Pan
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
                                     let badge_r = ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&inst_badge)
                                                 .size(10.5)
-                                                .color(Color32::from_gray(145)),
+                                                .color(TEXT_MUTED),
                                         )
                                         .truncate()
                                         .sense(egui::Sense::click()),
@@ -1883,29 +2009,53 @@ impl PrismApp {
                                         inner_ctrl_used = true;
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
                                         let pan_r = ui.add(
                                             egui::DragValue::new(&mut track.pan)
                                                 .speed(0.02)
                                                 .range(-1.0..=1.0)
                                                 .fixed_decimals(2),
                                         );
+                                        if pan_r.double_clicked() {
+                                            track.pan = 0.0;
+                                            dirty = true;
+                                        }
                                         if pan_r.hovered() || pan_r.dragged() || pan_r.changed() {
                                             inner_ctrl_used = true;
                                         }
                                         dirty |= pan_r.changed();
-                                        ui.label(egui::RichText::new("Pan").small().color(Color32::from_gray(155)));
-                                        ui.spacing_mut().slider_width = 56.0;
-                                        let vol_r = ui.add(
-                                            egui::Slider::new(&mut track.volume, 0.0..=1.3)
-                                                .show_value(false),
-                                        );
+                                        let vol_r = theme::studio_hslider(
+                                            ui,
+                                            &mut track.volume,
+                                            0.0..=1.3,
+                                            0.85,
+                                            border_col,
+                                            68.0,
+                                        )
+                                        .on_hover_text("Track volume (double-click to reset)");
                                         if vol_r.hovered() || vol_r.dragged() || vol_r.changed() {
                                             inner_ctrl_used = true;
                                         }
                                         dirty |= vol_r.changed();
-                                        ui.label(egui::RichText::new("Vol").small().color(Color32::from_gray(155)));
                                     });
                                 });
+
+                                // Subtle live mini peak activity strip along bottom of track card
+                                if peak_lvl > 0.01 {
+                                    ui.add_space(2.0);
+                                    let (mbar, _) = ui.allocate_exact_size(
+                                        Vec2::new(inner_w, 2.5),
+                                        egui::Sense::hover(),
+                                    );
+                                    let mp = ui.painter_at(mbar);
+                                    mp.rect_filled(mbar, 1.0, BG_WELL);
+                                    let w = mbar.width() * peak_lvl;
+                                    mp.rect_filled(
+                                        Rect::from_min_size(mbar.min, Vec2::new(w, mbar.height())),
+                                        1.0,
+                                        if peak_lvl > 0.9 { ROSE } else { EMERALD },
+                                    );
+                                }
                             });
 
                         let card_rect = frame_resp.response.rect;
@@ -2026,8 +2176,14 @@ impl PrismApp {
         // --- RIGHT INSTRUMENT RACK PANEL (Harmor-style PrismSynth / Sampler / VST) ---
         egui::SidePanel::right("instrument_panel")
             .resizable(true)
-            .default_width(305.0)
-            .width_range(260.0..=380.0)
+            .default_width(308.0)
+            .width_range(265.0..=385.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+            )
             .show(ctx, |ui| {
                 self.ensure_valid_selection();
                 if let Some(track) = self.project.tracks.get_mut(self.active_track_idx) {
@@ -2151,7 +2307,13 @@ impl PrismApp {
             });
 
         // --- CENTER: PLAYLIST + FL-STYLE PIANO ROLL ---
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_BASE)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ctx, |ui| {
             self.ensure_valid_selection();
             let mut dirty = false;
 

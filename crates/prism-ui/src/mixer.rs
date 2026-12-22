@@ -1,4 +1,5 @@
-use egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use crate::theme::{self, AMBER, AMBER_SOFT, BG_BASE, BG_ELEVATED, BG_SURFACE, BG_WELL, BORDER_DEFAULT, BORDER_SUBTLE, EMERALD, GOLD, ROSE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
+use egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use prism_core::Project;
 use prism_dsp::AudioEngine;
 
@@ -30,44 +31,7 @@ fn format_pan(pan: f32) -> String {
     }
 }
 
-fn draw_vertical_meter(ui: &mut egui::Ui, peak_l: f32, peak_r: f32, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, height), egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 2.0, Color32::from_rgb(16, 18, 22));
-    p.rect_stroke(
-        rect,
-        2.0,
-        Stroke::new(0.8_f32, Color32::from_rgb(50, 54, 64)),
-        egui::StrokeKind::Inside,
-    );
-
-    let inner_h = (rect.height() - 4.0).max(1.0);
-    let draw_ch = |x0: f32, x1: f32, v: f32| {
-        let clamped = v.clamp(0.0, 1.0);
-        if clamped < 0.005 {
-            return;
-        }
-        let h = clamped * inner_h;
-        let y_top = rect.max.y - 2.0 - h;
-        let col = if clamped > 0.90 {
-            Color32::from_rgb(245, 72, 72)
-        } else if clamped > 0.70 {
-            Color32::from_rgb(245, 195, 65)
-        } else {
-            Color32::from_rgb(80, 225, 130)
-        };
-        p.rect_filled(
-            Rect::from_min_max(Pos2::new(x0, y_top), Pos2::new(x1, rect.max.y - 2.0)),
-            1.0,
-            col,
-        );
-    };
-
-    draw_ch(rect.min.x + 2.0, rect.center().x - 0.5, peak_l);
-    draw_ch(rect.center().x + 0.5, rect.max.x - 2.0, peak_r);
-}
-
-/// Bottom DAW Mixer Console with per-track vertical faders, stereo VU meters, Pan, Mute/Solo, and Master strip.
+/// Studio Hardware Mixer Console with sculpted faders, segmented LED VU meters, pan, M/S LEDs & Master bus.
 pub fn show_mixer_panel(
     ui: &mut egui::Ui,
     project: &mut Project,
@@ -78,197 +42,240 @@ pub fn show_mixer_panel(
     let mut dirty = false;
 
     ui.horizontal(|ui| {
+        theme::section_header(ui, "MIXER CONSOLE", EMERALD);
+        ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("MIXER")
-                .strong()
-                .color(Color32::from_rgb(130, 224, 168)),
-        );
-        ui.separator();
-        ui.label(
-            egui::RichText::new("Per-track volume, pan, mute/solo & live stereo meters (double-click fader to reset)")
-                .small()
-                .color(Color32::from_gray(145)),
+            egui::RichText::new("Double-click any fader or pan to reset  •  Click channel title to focus")
+                .size(10.5)
+                .color(TEXT_MUTED),
         );
     });
-    ui.add_space(3.0);
+    ui.add_space(4.0);
 
-    let fader_h = 88.0;
+    let fader_h = 92.0;
 
-    egui::ScrollArea::horizontal().show(ui, |ui| {
-        ui.horizontal_top(|ui| {
-            // --- Per-Track Channel Strips ---
-            for (idx, track) in project.tracks.iter_mut().enumerate() {
-                let selected = idx == active_track_idx;
-                let accent = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
-                let bg = if selected {
-                    Color32::from_rgb(40, 45, 58)
-                } else {
-                    Color32::from_rgb(28, 31, 38)
-                };
+    egui::ScrollArea::horizontal()
+        .id_salt("mixer_hscroll")
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                // --- Per-Track Channel Strips ---
+                for (idx, track) in project.tracks.iter_mut().enumerate() {
+                    let selected = idx == active_track_idx;
+                    let accent = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
+                    let strip_bg = if selected { BG_ELEVATED } else { BG_SURFACE };
+                    let strip_stroke = if selected { accent } else { BORDER_DEFAULT };
 
-                egui::Frame::NONE
-                    .fill(bg)
-                    .corner_radius(4.0)
-                    .inner_margin(6.0)
-                    .stroke(Stroke::new(
-                        if selected { 1.4_f32 } else { 0.8_f32 },
-                        if selected { accent } else { Color32::from_gray(52) },
-                    ))
-                    .show(ui, |ui| {
-                        ui.set_width(82.0);
-                        ui.vertical_centered(|ui| {
-                            // Color strip header + track selector
-                            let (bar_r, _) =
-                                ui.allocate_exact_size(Vec2::new(78.0, 4.0), egui::Sense::hover());
-                            ui.painter().rect_filled(bar_r, 1.5, accent);
+                    egui::Frame::NONE
+                        .fill(strip_bg)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(6, 6))
+                        .stroke(Stroke::new(if selected { 1.4_f32 } else { 0.9_f32 }, strip_stroke))
+                        .show(ui, |ui| {
+                            ui.set_width(88.0);
+                            ui.vertical_centered(|ui| {
+                                // Top color strip + channel number pill
+                                let (bar_r, _) =
+                                    ui.allocate_exact_size(Vec2::new(82.0, 4.0), egui::Sense::hover());
+                                ui.painter().rect_filled(bar_r, 2.0, accent);
 
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(&track.name).small().strong(),
+                                ui.add_space(2.0);
+                                let name_col = if selected { Color32::WHITE } else { TEXT_PRIMARY };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(&track.name)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(name_col),
+                                        )
+                                        .frame(false)
+                                        .truncate(),
                                     )
-                                    .frame(false)
-                                    .truncate(),
-                                )
-                                .clicked()
-                            {
-                                events.push(MixerEvent::SelectTrack(idx));
-                            }
-
-                            // Vertical Fader + Stereo VU Meter side-by-side
-                            let (pk_l, pk_r) = engine.track_peaks(idx);
-                            ui.horizontal(|ui| {
-                                ui.add_space(10.0);
-                                ui.spacing_mut().slider_width = fader_h;
-                                let resp = ui.add(
-                                    egui::Slider::new(&mut track.volume, 0.0..=1.3)
-                                        .vertical()
-                                        .show_value(false),
-                                );
-                                if resp.double_clicked() {
-                                    track.volume = 0.85;
-                                    dirty = true;
-                                } else if resp.changed() {
-                                    dirty = true;
-                                }
-                                ui.add_space(4.0);
-                                draw_vertical_meter(ui, pk_l, pk_r, fader_h);
-                            });
-
-                            // dB readout
-                            ui.label(
-                                egui::RichText::new(format_db(track.volume))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(Color32::from_gray(190)),
-                            );
-
-                            // Pan control
-                            ui.horizontal(|ui| {
-                                ui.add_space(4.0);
-                                let pan_resp = ui.add(
-                                    egui::DragValue::new(&mut track.pan)
-                                        .speed(0.02)
-                                        .range(-1.0..=1.0)
-                                        .custom_formatter(|v, _| format_pan(v as f32)),
-                                );
-                                if pan_resp.double_clicked() {
-                                    track.pan = 0.0;
-                                    dirty = true;
-                                } else if pan_resp.changed() {
-                                    dirty = true;
+                                    .clicked()
+                                {
+                                    events.push(MixerEvent::SelectTrack(idx));
                                 }
 
-                                // M / S buttons
-                                let m_btn = egui::Button::new(egui::RichText::new("M").small()).fill(
-                                    if track.mute {
-                                        Color32::from_rgb(195, 58, 58)
-                                    } else {
-                                        Color32::from_rgb(46, 50, 60)
-                                    },
-                                );
-                                if ui.add(m_btn).clicked() {
-                                    track.mute = !track.mute;
-                                    dirty = true;
-                                }
-                                let s_btn = egui::Button::new(egui::RichText::new("S").small()).fill(
-                                    if track.solo {
-                                        Color32::from_rgb(215, 165, 45)
-                                    } else {
-                                        Color32::from_rgb(46, 50, 60)
-                                    },
-                                );
-                                if ui.add(s_btn).clicked() {
-                                    track.solo = !track.solo;
-                                    dirty = true;
-                                }
+                                // Sculpted Hardware Fader + Segmented Stereo LED VU Meter
+                                let (pk_l, pk_r) = engine.track_peaks(idx);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    let fresp = theme::studio_fader(
+                                        ui,
+                                        &mut track.volume,
+                                        0.0..=1.3,
+                                        0.85,
+                                        accent,
+                                        fader_h,
+                                    );
+                                    if fresp.changed() {
+                                        dirty = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    theme::segmented_vu_meter(
+                                        ui,
+                                        pk_l,
+                                        pk_r,
+                                        Vec2::new(16.0, fader_h),
+                                        false,
+                                    );
+                                });
+
+                                ui.add_space(2.0);
+                                // Recessed LCD dB readout
+                                egui::Frame::NONE
+                                    .fill(BG_WELL)
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .stroke(Stroke::new(0.7_f32, BORDER_SUBTLE))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format_db(track.volume))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    });
+
+                                ui.add_space(3.0);
+                                // Bottom row: Pan DragValue + M / S LED pads
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    ui.add_space(2.0);
+                                    let pan_resp = ui.add(
+                                        egui::DragValue::new(&mut track.pan)
+                                            .speed(0.02)
+                                            .range(-1.0..=1.0)
+                                            .custom_formatter(|v, _| format_pan(v as f32)),
+                                    );
+                                    if pan_resp.double_clicked() {
+                                        track.pan = 0.0;
+                                        dirty = true;
+                                    } else if pan_resp.changed() {
+                                        dirty = true;
+                                    }
+
+                                    if theme::led_pad(ui, "M", track.mute, ROSE, Vec2::new(19.0, 17.0))
+                                        .on_hover_text("Mute channel")
+                                        .clicked()
+                                    {
+                                        track.mute = !track.mute;
+                                        dirty = true;
+                                    }
+                                    if theme::led_pad(ui, "S", track.solo, GOLD, Vec2::new(19.0, 17.0))
+                                        .on_hover_text("Solo channel")
+                                        .clicked()
+                                    {
+                                        track.solo = !track.solo;
+                                        dirty = true;
+                                    }
+                                });
                             });
                         });
-                    });
+                    ui.add_space(5.0);
+                }
+
+                // Subtle vertical divider before Master Bus
+                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(8.0, fader_h + 68.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_r.center().x, sep_r.min.y + 8.0),
+                        Pos2::new(sep_r.center().x, sep_r.max.y - 8.0),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_DEFAULT),
+                );
                 ui.add_space(4.0);
-            }
 
-            ui.separator();
+                // --- MASTER BUS STRIP ---
+                let (m_l, m_r) = engine.master_peaks();
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(34, 30, 40))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .stroke(Stroke::new(1.4_f32, AMBER))
+                    .show(ui, |ui| {
+                        ui.set_width(96.0);
+                        ui.vertical_centered(|ui| {
+                            let (bar_r, _) =
+                                ui.allocate_exact_size(Vec2::new(88.0, 4.0), egui::Sense::hover());
+                            ui.painter().rect_filled(bar_r, 2.0, AMBER);
 
-            // --- MASTER Channel Strip ---
-            let (m_l, m_r) = engine.master_peaks();
-            egui::Frame::NONE
-                .fill(Color32::from_rgb(36, 33, 42))
-                .corner_radius(4.0)
-                .inner_margin(6.0)
-                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(245, 148, 70)))
-                .show(ui, |ui| {
-                    ui.set_width(86.0);
-                    ui.vertical_centered(|ui| {
-                        let (bar_r, _) =
-                            ui.allocate_exact_size(Vec2::new(80.0, 4.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(bar_r, 1.5, Color32::from_rgb(245, 148, 70));
-
-                        ui.label(
-                            egui::RichText::new("MASTER")
-                                .small()
-                                .strong()
-                                .color(Color32::from_rgb(255, 185, 110)),
-                        );
-
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.spacing_mut().slider_width = fader_h;
-                            let resp = ui.add(
-                                egui::Slider::new(&mut project.master_volume, 0.0..=1.4)
-                                    .vertical()
-                                    .show_value(false),
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new("MASTER")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(AMBER_SOFT),
                             );
-                            if resp.double_clicked() {
-                                project.master_volume = 1.0;
-                                dirty = true;
-                            } else if resp.changed() {
-                                dirty = true;
-                            }
-                            ui.add_space(4.0);
-                            draw_vertical_meter(ui, m_l, m_r, fader_h);
-                        });
 
-                        ui.label(
-                            egui::RichText::new(format_db(project.master_volume))
-                                .monospace()
-                                .size(10.0)
-                                .color(Color32::from_rgb(255, 200, 140)),
-                        );
-                        ui.label(
-                            egui::RichText::new("Limiter ON")
-                                .size(9.5)
-                                .color(Color32::from_gray(145)),
-                        );
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                let fresp = theme::studio_fader(
+                                    ui,
+                                    &mut project.master_volume,
+                                    0.0..=1.4,
+                                    1.0,
+                                    AMBER,
+                                    fader_h,
+                                );
+                                if fresp.changed() {
+                                    dirty = true;
+                                }
+                                ui.add_space(6.0);
+                                theme::segmented_vu_meter(
+                                    ui,
+                                    m_l,
+                                    m_r,
+                                    Vec2::new(18.0, fader_h),
+                                    false,
+                                );
+                            });
+
+                            ui.add_space(2.0);
+                            egui::Frame::NONE
+                                .fill(BG_WELL)
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                .stroke(Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(255, 156, 66, 95)))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format_db(project.master_volume))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(AMBER_SOFT),
+                                    );
+                                });
+
+                            ui.add_space(4.0);
+                            // True-peak limiter badge
+                            egui::Frame::NONE
+                                .fill(BG_BASE)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .stroke(Stroke::new(0.7_f32, BORDER_SUBTLE))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (led, _) = ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
+                                        ui.painter().circle_filled(led.center(), 3.0, EMERALD);
+                                        ui.label(
+                                            egui::RichText::new("LIMITER")
+                                                .size(9.0)
+                                                .strong()
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    });
+                                });
+                        });
                     });
-                });
+            });
         });
-    });
 
     if dirty {
         events.push(MixerEvent::ProjectModified);
     }
 
+    // Subtle top border highlight across the mixer dock
+    let _ = Rect::NOTHING;
     events
 }
