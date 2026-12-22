@@ -1,8 +1,10 @@
+use crate::browser::{BrowserAction, BrowserState};
 use crate::mixer::{MixerEvent, show_mixer_panel};
 use crate::piano_roll::{PianoRollEvent, PianoRollState};
 use crate::playlist::{PlaylistEvent, PlaylistState};
 use crate::synth_popup::{SynthPopupEvent, show_prism_synth_popup};
 use crate::synth_ui::{SynthUiAction, show_instrument_panel};
+use crate::user_data::{AppConfig, delete_user_preset, load_user_presets, save_user_preset};
 use egui::{self, Color32, Rect, Vec2};
 use prism_core::{
     BuiltinDrum, GlobalVstOverride, InstrumentKind, Pattern, PlaylistClip, PrismSynthParams,
@@ -193,6 +195,12 @@ pub struct PrismApp {
     rename_buf: String,
     synth_popup_track_id: Option<u64>,
     synth_popup_preview_key: Option<u8>,
+    config: AppConfig,
+    show_browser: bool,
+    browser: BrowserState,
+    user_presets: Vec<PrismSynthParams>,
+    save_preset_open: bool,
+    save_preset_buf: String,
     pub exit_requested: bool,
 }
 
@@ -203,6 +211,10 @@ impl PrismApp {
         visuals.panel_fill = Color32::from_rgb(28, 30, 36);
         visuals.window_fill = Color32::from_rgb(32, 35, 42);
         ctx.set_visuals(visuals);
+
+        let config = AppConfig::load();
+        let browser = BrowserState::new(&config.browser_folders);
+        let user_presets = load_user_presets();
 
         let project = Project::demo_cyberspace();
         let active_pattern_id = project
@@ -230,6 +242,10 @@ impl PrismApp {
         let vst_load_tx = spawn_vst_loader_worker(bg_tx.clone(), Arc::clone(&vst_load_gen));
         let scanned_vst3s = scan_system_vst3();
 
+        let show_browser = config.show_browser;
+        let show_playlist = config.show_playlist;
+        let show_mixer = config.show_mixer;
+
         let mut app = Self {
             project,
             engine,
@@ -237,8 +253,8 @@ impl PrismApp {
             active_pattern_id,
             piano_roll: PianoRollState::default(),
             playlist: PlaylistState::default(),
-            show_playlist: true,
-            show_mixer: true,
+            show_playlist,
+            show_mixer,
             follow_playhead: true,
             status_text: status,
             start_instant: Instant::now(),
@@ -256,6 +272,12 @@ impl PrismApp {
             rename_buf: String::new(),
             synth_popup_track_id: None,
             synth_popup_preview_key: None,
+            config,
+            show_browser,
+            browser,
+            user_presets,
+            save_preset_open: false,
+            save_preset_buf: String::new(),
             exit_requested: false,
         };
 
@@ -675,35 +697,103 @@ impl PrismApp {
         }
     }
 
+    pub fn update_window_state(&mut self, maximized: bool, width: u32, height: u32) {
+        self.config.window_maximized = maximized;
+        if !maximized && width >= 960 && height >= 620 {
+            self.config.window_width = width;
+            self.config.window_height = height;
+        }
+    }
+
+    pub fn save_window_state(&mut self, maximized: bool, width: u32, height: u32) {
+        self.update_window_state(maximized, width, height);
+        self.persist_config();
+    }
+
+    fn persist_config(&mut self) {
+        self.config.show_browser = self.show_browser;
+        self.config.show_playlist = self.show_playlist;
+        self.config.show_mixer = self.show_mixer;
+        self.config.save();
+    }
+
+    fn save_user_preset_for_track(&mut self, track_id: u64, name: String) {
+        let mut to_save = None;
+        if let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == track_id)
+            && let InstrumentKind::PrismSynth(params) = &mut track.instrument
+        {
+            let mut copy = params.clone();
+            copy.preset_name = name.trim().to_string();
+            to_save = Some(copy);
+        }
+        if let Some(copy) = to_save {
+            match save_user_preset(&copy) {
+                Ok(path) => {
+                    if let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == track_id)
+                        && let InstrumentKind::PrismSynth(params) = &mut track.instrument
+                    {
+                        params.preset_name = copy.preset_name.clone();
+                    }
+                    self.user_presets = load_user_presets();
+                    self.sync_project();
+                    self.status_text = format!(
+                        "Saved preset '{}' -> {}",
+                        copy.preset_name,
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_text = e;
+                }
+            }
+        }
+    }
+
+    fn delete_user_preset_by_name(&mut self, name: &str) {
+        match delete_user_preset(name) {
+            Ok(()) => {
+                self.user_presets = load_user_presets();
+                self.status_text = format!("Deleted user preset '{name}'.");
+            }
+            Err(e) => {
+                self.status_text = e;
+            }
+        }
+    }
+
+    fn import_midi_path(&mut self, path: &std::path::Path) {
+        match midi::import_midi_file(path) {
+            Ok(proj) => {
+                let count = proj.tracks.len();
+                self.engine.send(AudioCommand::StopAndRewind);
+                self.project = proj;
+                self.active_track_idx = 0;
+                self.active_pattern_id = self
+                    .project
+                    .tracks
+                    .first()
+                    .and_then(|t| t.clips.first().map(|c| c.pattern_id))
+                    .unwrap_or(1);
+                self.current_project_path = None;
+                self.sync_project();
+                self.status_text = format!(
+                    "Imported MIDI ({count} tracks, {:.1} BPM): {}",
+                    self.project.bpm,
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.status_text = format!("MIDI import error: {e}");
+            }
+        }
+    }
+
     fn do_import_midi(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("Standard MIDI File", &["mid", "midi"])
             .pick_file()
         {
-            match midi::import_midi_file(&path) {
-                Ok(proj) => {
-                    let count = proj.tracks.len();
-                    self.engine.send(AudioCommand::StopAndRewind);
-                    self.project = proj;
-                    self.active_track_idx = 0;
-                    self.active_pattern_id = self
-                        .project
-                        .tracks
-                        .first()
-                        .and_then(|t| t.clips.first().map(|c| c.pattern_id))
-                        .unwrap_or(1);
-                    self.current_project_path = None;
-                    self.sync_project();
-                    self.status_text = format!(
-                        "Imported MIDI ({count} tracks, {:.1} BPM): {}",
-                        self.project.bpm,
-                        path.display()
-                    );
-                }
-                Err(e) => {
-                    self.status_text = format!("MIDI import error: {e}");
-                }
-            }
+            self.import_midi_path(&path);
         }
     }
 
@@ -1034,9 +1124,14 @@ impl PrismApp {
                 });
 
                 ui.menu_button("View", |ui| {
-                    ui.checkbox(&mut self.show_playlist, "Playlist");
-                    ui.checkbox(&mut self.show_mixer, "Mixer Console");
+                    let mut view_changed = false;
+                    view_changed |= ui.checkbox(&mut self.show_browser, "Browser Sidebar").changed();
+                    view_changed |= ui.checkbox(&mut self.show_playlist, "Playlist").changed();
+                    view_changed |= ui.checkbox(&mut self.show_mixer, "Mixer Console").changed();
                     ui.checkbox(&mut self.follow_playhead, "Follow Playhead");
+                    if view_changed {
+                        self.persist_config();
+                    }
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1162,10 +1257,15 @@ impl PrismApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.show_mixer, "Mixer");
-                    ui.checkbox(&mut self.show_playlist, "Playlist");
+                    let mut view_changed = false;
+                    view_changed |= ui.checkbox(&mut self.show_mixer, "Mixer").changed();
+                    view_changed |= ui.checkbox(&mut self.show_playlist, "Playlist").changed();
+                    view_changed |= ui.checkbox(&mut self.show_browser, "Browser").changed();
                     ui.checkbox(&mut self.follow_playhead, "Follow")
                         .on_hover_text("Auto-scroll Piano Roll & Playlist to follow playhead (FL-style)");
+                    if view_changed {
+                        self.persist_config();
+                    }
                 });
 
                 if proj_dirty {
@@ -1229,11 +1329,197 @@ impl PrismApp {
                 });
         }
 
+        // --- FL-STYLE LEFT BROWSER SIDEBAR (Projects, Samples, Built-in Drums & Presets) ---
+        if self.show_browser {
+            egui::SidePanel::left("browser_panel")
+                .resizable(true)
+                .default_width(214.0)
+                .width_range(175.0..=340.0)
+                .show(ctx, |ui| {
+                    let browser_actions = self.browser.show(ui, &self.user_presets);
+                    for act in browser_actions {
+                        match act {
+                            BrowserAction::LoadExample(key) => {
+                                self.open_vst_editors.clear();
+                                self.vst_editor_handles.clear();
+                                self.engine.send(AudioCommand::StopAndRewind);
+                                self.project = if key == "cyberspace" {
+                                    Project::demo_cyberspace()
+                                } else {
+                                    Project::demo_project()
+                                };
+                                self.active_track_idx = 0;
+                                self.current_project_path = None;
+                                self.ensure_valid_selection();
+                                self.sync_project();
+                                self.status_text = format!(
+                                    "Loaded '{}' ({:.0} BPM) — Press Space to play!",
+                                    self.project.name, self.project.bpm
+                                );
+                            }
+                            BrowserAction::OpenProjectFile(path) => {
+                                let ext = path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if ext == "flp" {
+                                    self.import_flp_path(&path);
+                                } else if ext == "mid" || ext == "midi" {
+                                    self.import_midi_path(&path);
+                                } else {
+                                    self.open_project_path(&path);
+                                }
+                            }
+                            BrowserAction::PreviewSample(path) => match load_sample_file(&path) {
+                                Ok(loaded) => {
+                                    self.engine.send(AudioCommand::PreviewOneShot {
+                                        sample: Some(loaded),
+                                        drum: BuiltinDrum::Kick,
+                                    });
+                                    self.status_text = format!(
+                                        "Previewing: {} (double-click or '+' to load into a track)",
+                                        path.file_name()
+                                            .map(|s| s.to_string_lossy().to_string())
+                                            .unwrap_or_default()
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_text = format!("Preview failed: {e}");
+                                }
+                            },
+                            BrowserAction::LoadSampleToTrack(path) => match load_sample_file(&path) {
+                                Ok(loaded) => {
+                                    self.ensure_valid_selection();
+                                    let is_sampler = self
+                                        .project
+                                        .tracks
+                                        .get(self.active_track_idx)
+                                        .is_some_and(|t| {
+                                            matches!(t.instrument, InstrumentKind::Sampler(_))
+                                        });
+                                    if !is_sampler {
+                                        self.add_track(true);
+                                    }
+                                    if let Some(track) =
+                                        self.project.tracks.get_mut(self.active_track_idx)
+                                    {
+                                        let tid = track.id;
+                                        if let Some(stem) =
+                                            path.file_stem().and_then(|s| s.to_str())
+                                        {
+                                            track.name = stem.to_string();
+                                        }
+                                        if let InstrumentKind::Sampler(sp) = &mut track.instrument {
+                                            sp.sample_path = Some(loaded.path.clone());
+                                        }
+                                        self.engine.send(AudioCommand::SetLoadedSample {
+                                            track_id: tid,
+                                            sample: Some(Arc::clone(&loaded)),
+                                        });
+                                        self.engine.send(AudioCommand::PreviewOneShot {
+                                            sample: Some(loaded),
+                                            drum: BuiltinDrum::Kick,
+                                        });
+                                        self.sync_project();
+                                        self.status_text =
+                                            format!("Loaded sample into track: {}", path.display());
+                                    }
+                                }
+                                Err(e) => {
+                                    self.status_text = format!("Sample load error: {e}");
+                                }
+                            },
+                            BrowserAction::PreviewBuiltinDrum(drum) => {
+                                self.engine.send(AudioCommand::PreviewOneShot {
+                                    sample: None,
+                                    drum,
+                                });
+                                self.status_text = format!(
+                                    "Previewing built-in drum: {} (double-click or '+' to load)",
+                                    drum.label()
+                                );
+                            }
+                            BrowserAction::LoadBuiltinDrumToTrack(drum) => {
+                                self.ensure_valid_selection();
+                                let is_sampler = self
+                                    .project
+                                    .tracks
+                                    .get(self.active_track_idx)
+                                    .is_some_and(|t| {
+                                        matches!(t.instrument, InstrumentKind::Sampler(_))
+                                    });
+                                if !is_sampler {
+                                    self.add_track(true);
+                                }
+                                if let Some(track) =
+                                    self.project.tracks.get_mut(self.active_track_idx)
+                                {
+                                    let tid = track.id;
+                                    track.name = drum.label().to_string();
+                                    if let InstrumentKind::Sampler(sp) = &mut track.instrument {
+                                        sp.builtin_drum = drum;
+                                        sp.sample_path = None;
+                                    }
+                                    self.engine.send(AudioCommand::SetLoadedSample {
+                                        track_id: tid,
+                                        sample: None,
+                                    });
+                                    self.engine.send(AudioCommand::PreviewOneShot {
+                                        sample: None,
+                                        drum,
+                                    });
+                                    self.sync_project();
+                                    self.status_text =
+                                        format!("Loaded built-in drum: {}", drum.label());
+                                }
+                            }
+                            BrowserAction::ApplySynthPreset(preset) => {
+                                self.ensure_valid_selection();
+                                let is_synth = self
+                                    .project
+                                    .tracks
+                                    .get(self.active_track_idx)
+                                    .is_some_and(|t| {
+                                        matches!(t.instrument, InstrumentKind::PrismSynth(_))
+                                    });
+                                if !is_synth {
+                                    self.add_track(false);
+                                }
+                                if let Some(track) =
+                                    self.project.tracks.get_mut(self.active_track_idx)
+                                {
+                                    let pname = preset.preset_name.clone();
+                                    track.instrument = InstrumentKind::PrismSynth(preset);
+                                    self.sync_project();
+                                    self.status_text =
+                                        format!("Applied PrismSynth preset '{pname}'");
+                                }
+                            }
+                            BrowserAction::AddCustomFolder(dir) => {
+                                if !self.config.browser_folders.contains(&dir) {
+                                    self.config.browser_folders.push(dir.clone());
+                                    self.persist_config();
+                                    self.browser.refresh(&self.config.browser_folders);
+                                    self.status_text =
+                                        format!("Pinned folder in Browser: {}", dir.display());
+                                }
+                            }
+                            BrowserAction::RemoveCustomFolder(dir) => {
+                                self.config.browser_folders.retain(|p| p != &dir);
+                                self.persist_config();
+                                self.browser.refresh(&self.config.browser_folders);
+                            }
+                        }
+                    }
+                });
+        }
+
         // --- LEFT TRACKS / CHANNEL RACK PANEL ---
         egui::SidePanel::left("tracks_panel")
             .resizable(true)
-            .default_width(292.0)
-            .width_range(245.0..=440.0)
+            .default_width(264.0)
+            .width_range(235.0..=390.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("TRACKS").strong());
@@ -1438,7 +1724,7 @@ impl PrismApp {
                                             )
                                             .changed();
                                         ui.label(egui::RichText::new("Pan").small().color(Color32::from_gray(155)));
-                                        ui.spacing_mut().slider_width = 78.0;
+                                        ui.spacing_mut().slider_width = 56.0;
                                         dirty |= ui
                                             .add(
                                                 egui::Slider::new(&mut track.volume, 0.0..=1.3)
@@ -1530,6 +1816,9 @@ impl PrismApp {
                         ui,
                         &name,
                         &mut track.instrument,
+                        &self.user_presets,
+                        &mut self.save_preset_open,
+                        &mut self.save_preset_buf,
                         t_sec,
                         global_mode,
                         &self.scanned_vst3s,
@@ -1542,6 +1831,8 @@ impl PrismApp {
                     let mut capture_vst: Option<VstPluginParams> = None;
                     let mut want_open_editor = false;
                     let mut want_sync_state = false;
+                    let mut save_preset_name: Option<String> = None;
+                    let mut delete_preset_name: Option<String> = None;
 
                     for act in actions {
                         match act {
@@ -1583,6 +1874,12 @@ impl PrismApp {
                             SynthUiAction::OpenPrismSynthPopup => {
                                 self.synth_popup_track_id = Some(track_id);
                             }
+                            SynthUiAction::SaveUserPreset(name) => {
+                                save_preset_name = Some(name);
+                            }
+                            SynthUiAction::DeleteUserPreset(name) => {
+                                delete_preset_name = Some(name);
+                            }
                             SynthUiAction::SyncVstState => {
                                 want_sync_state = true;
                             }
@@ -1595,6 +1892,12 @@ impl PrismApp {
                                 self.status_text = msg;
                             }
                         }
+                    }
+                    if let Some(pname) = save_preset_name {
+                        self.save_user_preset_for_track(track_id, pname);
+                    }
+                    if let Some(pname) = delete_preset_name {
+                        self.delete_user_preset_by_name(&pname);
                     }
                     if want_sync_state {
                         if self.sync_vst_state(track_id) {
@@ -1702,6 +2005,8 @@ impl PrismApp {
             let t_sec = self.start_instant.elapsed().as_secs_f32();
             let mut still_open = true;
             let mut popup_dirty = false;
+            let mut popup_save_preset: Option<String> = None;
+            let mut popup_delete_preset: Option<String> = None;
             if let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == popup_tid)
                 && let InstrumentKind::PrismSynth(params) = &mut track.instrument
             {
@@ -1711,6 +2016,9 @@ impl PrismApp {
                     &mut still_open,
                     &tname,
                     params,
+                    &self.user_presets,
+                    &mut self.save_preset_open,
+                    &mut self.save_preset_buf,
                     t_sec,
                     &mut self.synth_popup_preview_key,
                 );
@@ -1718,6 +2026,12 @@ impl PrismApp {
                     match ev {
                         SynthPopupEvent::Action(SynthUiAction::ParamsChanged) => {
                             popup_dirty = true;
+                        }
+                        SynthPopupEvent::Action(SynthUiAction::SaveUserPreset(name)) => {
+                            popup_save_preset = Some(name);
+                        }
+                        SynthPopupEvent::Action(SynthUiAction::DeleteUserPreset(name)) => {
+                            popup_delete_preset = Some(name);
                         }
                         SynthPopupEvent::Action(SynthUiAction::StatusMessage(msg)) => {
                             self.status_text = msg;
@@ -1740,6 +2054,12 @@ impl PrismApp {
                 }
             } else {
                 still_open = false;
+            }
+            if let Some(pname) = popup_save_preset {
+                self.save_user_preset_for_track(popup_tid, pname);
+            }
+            if let Some(pname) = popup_delete_preset {
+                self.delete_user_preset_by_name(&pname);
             }
             if !still_open {
                 if let Some(k) = self.synth_popup_preview_key.take() {

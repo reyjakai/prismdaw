@@ -1,4 +1,5 @@
 use crate::synth_ui::SynthUiAction;
+use crate::user_data::is_builtin_preset_name;
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use prism_core::PrismSynthParams;
 use prism_dsp::{analyze_wav_for_resynthesis, compute_preview_spectrum};
@@ -79,8 +80,8 @@ fn rotary_knob(
             let sweep = 1.50 * PI;
             let cur_ang = start_ang + norm * sweep;
 
-            // Outer dark track arc
-            let segs = 28;
+            // Outer dark track arc (16 crisp segments keeps CPU drag blazing fast!)
+            let segs = 16;
             let r_arc = radius + 2.5;
             for i in 0..segs {
                 let a0 = start_ang + (i as f32 / segs as f32) * sweep;
@@ -326,12 +327,16 @@ fn section_card(
 }
 
 /// Floating Harmor-inspired `PrismSynth` studio popup window with rotary knobs, vertical levers,
-/// live 64-partial spectrum display, and interactive bottom audition keyboard!
+/// live 64-partial spectrum display, editable/saveable presets, and interactive audition keyboard!
+#[allow(clippy::too_many_arguments)]
 pub fn show_prism_synth_popup(
     ctx: &egui::Context,
     open: &mut bool,
     track_name: &str,
     p: &mut PrismSynthParams,
+    user_presets: &[PrismSynthParams],
+    save_preset_open: &mut bool,
+    save_preset_buf: &mut String,
     time_sec: f32,
     active_preview_key: &mut Option<u8>,
 ) -> Vec<SynthPopupEvent> {
@@ -359,15 +364,16 @@ pub fn show_prism_synth_popup(
         .fade_in(false)
         .fade_out(false)
         .default_pos(Pos2::new(280.0, 96.0))
-        .fixed_size(Vec2::new(824.0, 515.0))
+        .fixed_size(Vec2::new(824.0, if *save_preset_open { 546.0 } else { 515.0 }))
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(Color32::from_rgb(24, 26, 32))
-                .stroke(Stroke::new(1.4_f32, Color32::from_rgb(104, 112, 132)))
+                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(108, 118, 140)))
+                .shadow(egui::Shadow::NONE)
                 .inner_margin(10.0),
         )
         .show(ctx, |ui| {
-            // --- Top Header: Preset Selector + Resynth Loader ---
+            // --- Top Header: Preset Selector + Save/Update/Delete + Resynth Loader ---
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("PRISM SYNTH")
@@ -375,21 +381,22 @@ pub fn show_prism_synth_popup(
                         .size(15.0)
                         .color(amber),
                 );
-                ui.label(
-                    egui::RichText::new("64-Partial Additive Engine")
-                        .small()
-                        .color(Color32::from_gray(165)),
-                );
                 ui.separator();
 
-                let presets = PrismSynthParams::presets();
+                let builtins = PrismSynthParams::presets();
                 let mut picked = None;
                 ui.label("Preset:");
                 egui::ComboBox::from_id_salt("popup_prism_preset")
-                    .width(165.0)
+                    .width(160.0)
                     .selected_text(&p.preset_name)
                     .show_ui(ui, |ui| {
-                        for pr in &presets {
+                        ui.label(
+                            egui::RichText::new("Built-in Presets")
+                                .small()
+                                .strong()
+                                .color(Color32::from_gray(155)),
+                        );
+                        for pr in &builtins {
                             if ui
                                 .selectable_label(p.preset_name == pr.preset_name, &pr.preset_name)
                                 .clicked()
@@ -397,10 +404,70 @@ pub fn show_prism_synth_popup(
                                 picked = Some(pr.clone());
                             }
                         }
+                        if !user_presets.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("User Presets")
+                                    .small()
+                                    .strong()
+                                    .color(green),
+                            );
+                            for pr in user_presets {
+                                if ui
+                                    .selectable_label(
+                                        p.preset_name == pr.preset_name,
+                                        &pr.preset_name,
+                                    )
+                                    .clicked()
+                                {
+                                    picked = Some(pr.clone());
+                                }
+                            }
+                        }
                     });
                 if let Some(new_p) = picked {
                     *p = new_p;
                     changed = true;
+                }
+
+                let is_user_preset = !is_builtin_preset_name(&p.preset_name)
+                    && user_presets
+                        .iter()
+                        .any(|u| u.preset_name.eq_ignore_ascii_case(&p.preset_name));
+
+                if is_user_preset
+                    && ui
+                        .small_button("Save")
+                        .on_hover_text("Overwrite this user preset with current knob tweaks")
+                        .clicked()
+                {
+                    events.push(SynthPopupEvent::Action(SynthUiAction::SaveUserPreset(
+                        p.preset_name.clone(),
+                    )));
+                }
+                if ui
+                    .small_button("Save As...")
+                    .on_hover_text("Save tweaked knobs as a new custom preset (built-ins are always kept)")
+                    .clicked()
+                {
+                    *save_preset_open = !*save_preset_open;
+                    if *save_preset_open {
+                        *save_preset_buf = if is_builtin_preset_name(&p.preset_name) {
+                            format!("{} Custom", p.preset_name)
+                        } else {
+                            p.preset_name.clone()
+                        };
+                    }
+                }
+                if is_user_preset
+                    && ui
+                        .small_button("Del")
+                        .on_hover_text("Delete this custom user preset")
+                        .clicked()
+                {
+                    events.push(SynthPopupEvent::Action(SynthUiAction::DeleteUserPreset(
+                        p.preset_name.clone(),
+                    )));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -442,6 +509,44 @@ pub fn show_prism_synth_popup(
                     }
                 });
             });
+
+            if *save_preset_open {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(36, 40, 50))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(80, 165, 120)))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("New Preset Name:")
+                                    .small()
+                                    .strong()
+                                    .color(green),
+                            );
+                            let te = ui.add(
+                                egui::TextEdit::singleline(save_preset_buf)
+                                    .desired_width(240.0)
+                                    .hint_text("e.g. My Warm Cyber Lead"),
+                            );
+                            let submit = ui.small_button("Save Preset").clicked()
+                                || (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                            if submit {
+                                let name = save_preset_buf.trim().to_string();
+                                if !name.is_empty() {
+                                    events.push(SynthPopupEvent::Action(
+                                        SynthUiAction::SaveUserPreset(name),
+                                    ));
+                                    *save_preset_open = false;
+                                }
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                *save_preset_open = false;
+                            }
+                        });
+                    });
+            }
 
             ui.add_space(6.0);
 

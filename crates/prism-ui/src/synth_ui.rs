@@ -1,3 +1,4 @@
+use crate::user_data::is_builtin_preset_name;
 use egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use prism_core::{
     BuiltinDrum, GlobalVstOverride, InstrumentKind, PrismSynthParams, SamplerParams,
@@ -14,15 +15,21 @@ pub enum SynthUiAction {
     ReloadVstBackend,
     OpenVstEditor,
     OpenPrismSynthPopup,
+    SaveUserPreset(String),
+    DeleteUserPreset(String),
     SyncVstState,
     CaptureVstToKit,
     StatusMessage(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_instrument_panel(
     ui: &mut egui::Ui,
     track_name: &str,
     instrument: &mut InstrumentKind,
+    user_presets: &[PrismSynthParams],
+    save_preset_open: &mut bool,
+    save_preset_buf: &mut String,
     time_sec: f32,
     global_vst_mode: GlobalVstOverride,
     scanned_vst3s: &[ScannedPlugin],
@@ -36,7 +43,15 @@ pub fn show_instrument_panel(
 
     match instrument {
         InstrumentKind::PrismSynth(params) => {
-            show_prism_synth_ui(ui, params, time_sec, &mut actions);
+            show_prism_synth_ui(
+                ui,
+                params,
+                user_presets,
+                save_preset_open,
+                save_preset_buf,
+                time_sec,
+                &mut actions,
+            );
         }
         InstrumentKind::Sampler(params) => {
             show_sampler_ui(ui, params, &mut actions);
@@ -236,6 +251,9 @@ fn show_vst_ui(
 fn show_prism_synth_ui(
     ui: &mut egui::Ui,
     p: &mut PrismSynthParams,
+    user_presets: &[PrismSynthParams],
+    save_preset_open: &mut bool,
+    save_preset_buf: &mut String,
     time_sec: f32,
     actions: &mut Vec<SynthUiAction>,
 ) {
@@ -254,22 +272,89 @@ fn show_prism_synth_ui(
         actions.push(SynthUiAction::OpenPrismSynthPopup);
     }
 
-    // Preset selector
-    let presets = PrismSynthParams::presets();
+    // Preset selector (Built-in factory presets are ALWAYS available + editable User Presets!)
+    let builtins = PrismSynthParams::presets();
     let mut selected_preset: Option<PrismSynthParams> = None;
     ui.horizontal(|ui| {
         ui.label("Preset:");
         egui::ComboBox::from_id_salt("prism_preset")
-            .width(175.0)
+            .width(155.0)
             .selected_text(&p.preset_name)
             .show_ui(ui, |ui| {
-                for pr in &presets {
-                    if ui.selectable_label(p.preset_name == pr.preset_name, &pr.preset_name).clicked() {
+                ui.label(
+                    egui::RichText::new("Built-in Presets")
+                        .small()
+                        .strong()
+                        .color(Color32::from_gray(155)),
+                );
+                for pr in &builtins {
+                    if ui
+                        .selectable_label(p.preset_name == pr.preset_name, &pr.preset_name)
+                        .clicked()
+                    {
                         selected_preset = Some(pr.clone());
+                    }
+                }
+                if !user_presets.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("User Presets")
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(100, 230, 155)),
+                    );
+                    for pr in user_presets {
+                        if ui
+                            .selectable_label(p.preset_name == pr.preset_name, &pr.preset_name)
+                            .clicked()
+                        {
+                            selected_preset = Some(pr.clone());
+                        }
                     }
                 }
             });
     });
+    ui.horizontal(|ui| {
+        let is_user_preset = !is_builtin_preset_name(&p.preset_name)
+            && user_presets
+                .iter()
+                .any(|u| u.preset_name.eq_ignore_ascii_case(&p.preset_name));
+        if is_user_preset && ui.small_button("Save").clicked() {
+            actions.push(SynthUiAction::SaveUserPreset(p.preset_name.clone()));
+        }
+        if ui.small_button("Save As...").clicked() {
+            *save_preset_open = !*save_preset_open;
+            if *save_preset_open {
+                *save_preset_buf = if is_builtin_preset_name(&p.preset_name) {
+                    format!("{} Custom", p.preset_name)
+                } else {
+                    p.preset_name.clone()
+                };
+            }
+        }
+        if is_user_preset && ui.small_button("Delete").clicked() {
+            actions.push(SynthUiAction::DeleteUserPreset(p.preset_name.clone()));
+        }
+    });
+    if *save_preset_open {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(save_preset_buf)
+                    .desired_width(140.0)
+                    .hint_text("Preset name..."),
+            );
+            if ui.small_button("Save").clicked() {
+                let name = save_preset_buf.trim().to_string();
+                if !name.is_empty() {
+                    actions.push(SynthUiAction::SaveUserPreset(name));
+                    *save_preset_open = false;
+                }
+            }
+            if ui.small_button("×").clicked() {
+                *save_preset_open = false;
+            }
+        });
+    }
     if let Some(new_p) = selected_preset {
         *p = new_p;
         actions.push(SynthUiAction::ParamsChanged);

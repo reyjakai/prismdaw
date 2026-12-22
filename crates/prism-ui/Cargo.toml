@@ -19,5 +19,6 @@ egui-winit.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
 rfd.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

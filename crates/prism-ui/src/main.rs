@@ -1,10 +1,12 @@
 mod app;
+mod browser;
 mod mixer;
 mod piano_roll;
 mod playlist;
 mod sw_renderer;
 mod synth_popup;
 mod synth_ui;
+mod user_data;
 
 use egui::Color32;
 use softbuffer::{Context as SoftContext, Surface as SoftSurface};
@@ -46,7 +48,7 @@ impl WindowRunner {
     }
 
     fn request_throttled_redraw(&mut self) {
-        let min_interval = std::time::Duration::from_millis(25); // Cap at ~40 FPS so window moves/resizes never starve audio
+        let min_interval = std::time::Duration::from_millis(14); // Smooth ~60-70 FPS window/popup dragging
         let elapsed = self.last_render.elapsed();
         if elapsed >= min_interval {
             if let Some(w) = &self.window {
@@ -132,10 +134,15 @@ impl ApplicationHandler for WindowRunner {
         if self.window.is_some() {
             return;
         }
+        let cfg = user_data::AppConfig::load();
         let attrs = Window::default_attributes()
             .with_title("PrismDAW — Ultra-Light Rust Piano Roll & Additive Synth")
-            .with_inner_size(LogicalSize::new(1440.0, 880.0))
-            .with_min_inner_size(LogicalSize::new(960.0, 620.0));
+            .with_inner_size(LogicalSize::new(
+                cfg.window_width as f64,
+                cfg.window_height as f64,
+            ))
+            .with_min_inner_size(LogicalSize::new(960.0, 620.0))
+            .with_maximized(cfg.window_maximized);
 
         let window = Arc::new(
             event_loop
@@ -184,14 +191,48 @@ impl ApplicationHandler for WindowRunner {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut()) {
+                    let scale = window.scale_factor().max(1.0);
+                    let size = window.inner_size();
+                    app.save_window_state(
+                        window.is_maximized(),
+                        (size.width as f64 / scale).round() as u32,
+                        (size.height as f64 / scale).round() as u32,
+                    );
+                }
+                event_loop.exit();
+            }
             WindowEvent::RedrawRequested => {
                 self.render_frame();
                 if self.app.as_ref().is_some_and(|a| a.exit_requested) {
+                    if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut()) {
+                        let scale = window.scale_factor().max(1.0);
+                        let size = window.inner_size();
+                        app.save_window_state(
+                            window.is_maximized(),
+                            (size.width as f64 / scale).round() as u32,
+                            (size.height as f64 / scale).round() as u32,
+                        );
+                    }
                     event_loop.exit();
                 }
             }
-            WindowEvent::Resized(_) => self.request_throttled_redraw(),
+            WindowEvent::Resized(phys) => {
+                if let (Some(window), Some(app)) = (self.window.as_ref(), self.app.as_mut())
+                    && window.is_minimized() != Some(true)
+                    && phys.width > 0
+                    && phys.height > 0
+                {
+                    let scale = window.scale_factor().max(1.0);
+                    app.update_window_state(
+                        window.is_maximized(),
+                        (phys.width as f64 / scale).round() as u32,
+                        (phys.height as f64 / scale).round() as u32,
+                    );
+                }
+                self.request_throttled_redraw();
+            }
             _ => {}
         }
     }

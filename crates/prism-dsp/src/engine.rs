@@ -4,7 +4,7 @@ use crate::track_fx::TrackFxProcessor;
 use crate::vst_track::{VstBackendInstance, VstTrackProcessor, build_vst_backend};
 use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use prism_core::{InstrumentKind, Project};
+use prism_core::{BuiltinDrum, InstrumentKind, Project, SamplerParams};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,6 +19,8 @@ pub enum AudioCommand {
     StopAndRewind,
     PreviewNoteOn { track_id: u64, pitch: u8, velocity: f32 },
     PreviewNoteOff { track_id: u64, pitch: u8 },
+    /// Instant FL-style Browser auditioning for one-shot WAV/OGG/MP3 files or built-in drum synth voices!
+    PreviewOneShot { sample: Option<Arc<LoadedSample>>, drum: BuiltinDrum },
     SetLoadedSample { track_id: u64, sample: Option<Arc<LoadedSample>> },
     SetVstBackend { track_id: u64, backend: Box<VstBackendInstance> },
 }
@@ -45,6 +47,8 @@ pub struct RenderCore {
     pub playhead_beat: f64,
     runtimes: HashMap<u64, TrackRuntime>,
     sample_cache: HashMap<String, Arc<LoadedSample>>,
+    preview_sampler: SamplerInstrument,
+    preview_params: SamplerParams,
     pub master_peak_l: f32,
     pub master_peak_r: f32,
     pub track_peaks_l: [f32; MAX_METER_TRACKS],
@@ -60,6 +64,8 @@ impl RenderCore {
             playhead_beat: 0.0,
             runtimes: HashMap::new(),
             sample_cache: HashMap::new(),
+            preview_sampler: SamplerInstrument::new(sample_rate),
+            preview_params: SamplerParams::drum(BuiltinDrum::Kick, None),
             master_peak_l: 0.0,
             master_peak_r: 0.0,
             track_peaks_l: [0.0; MAX_METER_TRACKS],
@@ -201,6 +207,15 @@ impl RenderCore {
                 _ => {}
             }
         }
+    }
+
+    pub fn preview_one_shot(&mut self, sample: Option<Arc<LoadedSample>>, drum: BuiltinDrum) {
+        self.preview_sampler.panic();
+        self.preview_sampler.set_sample(sample);
+        self.preview_params.builtin_drum = drum;
+        self.preview_params.one_shot = true;
+        self.preview_params.pitch_offset = 0.0;
+        self.preview_sampler.note_on(60, 0.92, &self.preview_params);
     }
 
     pub fn preview_note_off(&mut self, track_id: u64, pitch: u8) {
@@ -472,6 +487,15 @@ impl RenderCore {
                     self.track_peaks_r[ti] = self.track_peaks_r[ti].max(tpk_r);
                 }
             }
+
+            // Mix browser audition preview channel (if active)
+            self.preview_sampler.render_block(
+                &self.preview_params,
+                slice_l,
+                slice_r,
+                0.88,
+                0.88,
+            );
 
             offset += n;
         }
@@ -751,6 +775,9 @@ fn drain_commands(core: &mut RenderCore, rx: &mut Consumer<AudioCommand>) {
             } => core.preview_note_on(track_id, pitch, velocity),
             AudioCommand::PreviewNoteOff { track_id, pitch } => {
                 core.preview_note_off(track_id, pitch)
+            }
+            AudioCommand::PreviewOneShot { sample, drum } => {
+                core.preview_one_shot(sample, drum);
             }
             AudioCommand::SetLoadedSample { track_id, sample } => {
                 core.set_track_sample(track_id, sample);

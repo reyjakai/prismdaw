@@ -23,16 +23,21 @@ impl SwTexture {
     }
 }
 
-/// Ultra-lightweight pure-CPU software rasterizer for `egui` meshes.
+/// Ultra-lightweight multi-threaded pure-CPU software rasterizer for `egui` meshes.
 /// Renders directly into a `softbuffer` `0x00RRGGBB` pixel slice with ZERO GPU/OpenGL driver overhead!
 pub struct SoftwareRenderer {
     textures: HashMap<TextureId, SwTexture>,
+    num_bands: usize,
 }
 
 impl SoftwareRenderer {
     pub fn new() -> Self {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         Self {
             textures: HashMap::new(),
+            num_bands: cores.clamp(1, 6),
         }
     }
 
@@ -50,7 +55,6 @@ impl SoftwareRenderer {
             };
 
             if let Some(pos) = image_delta.pos {
-                // Sub-region update
                 if let Some(tex) = self.textures.get_mut(id) {
                     for y in 0..h {
                         let dst_y = pos[1] + y;
@@ -65,7 +69,6 @@ impl SoftwareRenderer {
                     }
                 }
             } else {
-                // Full texture upload
                 self.textures.insert(
                     *id,
                     SwTexture {
@@ -81,7 +84,7 @@ impl SoftwareRenderer {
         }
     }
 
-    /// Clear `fb` (`0x00RRGGBB`) and rasterize all `egui` clipped primitives into it.
+    /// Clear `fb` (`0x00RRGGBB`) and rasterize all `egui` clipped primitives into it across CPU cores.
     pub fn render(
         &self,
         fb: &mut [u32],
@@ -91,8 +94,51 @@ impl SoftwareRenderer {
         clear_color: Color32,
         primitives: &[ClippedPrimitive],
     ) {
+        if fb_w == 0 || fb_h == 0 || fb.len() < fb_w * fb_h {
+            return;
+        }
         let clear_u32 = pack_rgb(clear_color.r(), clear_color.g(), clear_color.b());
-        fb.fill(clear_u32);
+        let active_fb = &mut fb[..fb_w * fb_h];
+
+        // Use multi-threaded horizontal band rendering whenever the framebuffer is large enough
+        let bands = if fb_h >= 240 && self.num_bands > 1 {
+            self.num_bands
+        } else {
+            1
+        };
+
+        if bands == 1 {
+            self.render_band(active_fb, fb_w, 0, fb_h as i32, pixels_per_point, clear_u32, primitives);
+            return;
+        }
+
+        let rows_per_band = fb_h.div_ceil(bands);
+        std::thread::scope(|scope| {
+            let mut band_y0 = 0usize;
+            for slice in active_fb.chunks_mut(rows_per_band * fb_w) {
+                let band_rows = slice.len() / fb_w;
+                let y0 = band_y0 as i32;
+                let y1 = (band_y0 + band_rows) as i32;
+                band_y0 += band_rows;
+                scope.spawn(move || {
+                    self.render_band(slice, fb_w, y0, y1, pixels_per_point, clear_u32, primitives);
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_band(
+        &self,
+        band_fb: &mut [u32],
+        fb_w: usize,
+        band_y0: i32,
+        band_y1: i32,
+        pixels_per_point: f32,
+        clear_u32: u32,
+        primitives: &[ClippedPrimitive],
+    ) {
+        band_fb.fill(clear_u32);
 
         for cp in primitives {
             let Primitive::Mesh(mesh) = &cp.primitive else {
@@ -104,22 +150,32 @@ impl SoftwareRenderer {
 
             let clip = cp.clip_rect;
             let cx0 = ((clip.min.x * pixels_per_point).floor() as i32).clamp(0, fb_w as i32);
-            let cy0 = ((clip.min.y * pixels_per_point).floor() as i32).clamp(0, fb_h as i32);
+            let cy0 = ((clip.min.y * pixels_per_point).floor() as i32).clamp(band_y0, band_y1);
             let cx1 = ((clip.max.x * pixels_per_point).ceil() as i32).clamp(0, fb_w as i32);
-            let cy1 = ((clip.max.y * pixels_per_point).ceil() as i32).clamp(0, fb_h as i32);
+            let cy1 = ((clip.max.y * pixels_per_point).ceil() as i32).clamp(band_y0, band_y1);
             if cx0 >= cx1 || cy0 >= cy1 {
                 continue;
             }
 
             let tex = self.textures.get(&mesh.texture_id);
-            self.rasterize_mesh(fb, fb_w, pixels_per_point, (cx0, cy0, cx1, cy1), mesh, tex);
+            self.rasterize_mesh(
+                band_fb,
+                fb_w,
+                band_y0,
+                pixels_per_point,
+                (cx0, cy0, cx1, cy1),
+                mesh,
+                tex,
+            );
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rasterize_mesh(
         &self,
-        fb: &mut [u32],
+        band_fb: &mut [u32],
         fb_w: usize,
+        band_y0: i32,
         ppp: f32,
         clip: (i32, i32, i32, i32),
         mesh: &Mesh,
@@ -130,8 +186,7 @@ impl SoftwareRenderer {
         let mut idx = 0;
 
         while idx + 2 < indices.len() {
-            // Fast-path for axis-aligned quads (2 triangles = 6 indices: 0,1,2, 2,3,0 or 0,1,2, 0,2,3)
-            // Most egui panels, piano-roll notes, grid lines, meters, and text glyphs are axis-aligned quads!
+            // Fast-path for axis-aligned quads (panels, notes, grid lines, meters, text glyphs)
             if idx + 5 < indices.len() {
                 let i0 = indices[idx] as usize;
                 let i1 = indices[idx + 1] as usize;
@@ -147,7 +202,6 @@ impl SoftwareRenderer {
                     && i4 < verts.len()
                     && i5 < verts.len()
                 {
-                    // Check if the 6 indices reference exactly 4 corners forming an axis-aligned rect with uniform color
                     let v0 = &verts[i0];
                     let v1 = &verts[i1];
                     let v2 = &verts[i2];
@@ -168,19 +222,27 @@ impl SoftwareRenderer {
                             if let Some((x0, y0, x1, y1, u0, v0_uv, u1, v1_uv)) =
                                 detect_axis_aligned_rect(quad, ppp)
                             {
-                                let is_solid =
-                                    (u1 - u0).abs() < 1e-6 && (v1_uv - v0_uv).abs() < 1e-6;
-                                if is_solid {
-                                    let solid_col = if let Some(t) = tex {
-                                        mul_color32(c, t.sample_nearest(u0, v0_uv))
-                                    } else {
-                                        c
-                                    };
-                                    fill_solid_rect(fb, fb_w, clip, x0, y0, x1, y1, solid_col);
-                                } else if let Some(t) = tex {
-                                    fill_textured_rect(
-                                        fb, fb_w, clip, x0, y0, x1, y1, u0, v0_uv, u1, v1_uv, c, t,
-                                    );
+                                // Reject early if outside this band vertically
+                                if (y1.ceil() as i32) > clip.1 && (y0.floor() as i32) < clip.3 {
+                                    let is_solid =
+                                        (u1 - u0).abs() < 1e-6 && (v1_uv - v0_uv).abs() < 1e-6;
+                                    if is_solid {
+                                        let solid_col = if u0 == 0.0 && v0_uv == 0.0 {
+                                            c
+                                        } else if let Some(t) = tex {
+                                            mul_color32(c, t.sample_nearest(u0, v0_uv))
+                                        } else {
+                                            c
+                                        };
+                                        fill_solid_rect(
+                                            band_fb, fb_w, band_y0, clip, x0, y0, x1, y1, solid_col,
+                                        );
+                                    } else if let Some(t) = tex {
+                                        fill_textured_rect(
+                                            band_fb, fb_w, band_y0, clip, x0, y0, x1, y1, u0,
+                                            v0_uv, u1, v1_uv, c, t,
+                                        );
+                                    }
                                 }
                                 idx += 6;
                                 continue;
@@ -198,7 +260,17 @@ impl SoftwareRenderer {
             if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
                 continue;
             }
-            rasterize_triangle(fb, fb_w, ppp, clip, &verts[i0], &verts[i1], &verts[i2], tex);
+            rasterize_triangle(
+                band_fb,
+                fb_w,
+                band_y0,
+                ppp,
+                clip,
+                &verts[i0],
+                &verts[i1],
+                &verts[i2],
+                tex,
+            );
         }
     }
 }
@@ -224,7 +296,6 @@ fn detect_axis_aligned_rect(
         return None;
     }
 
-    // Verify all 4 vertices sit strictly on the 4 corners of the bounding box
     let eps = 0.02;
     let mut mask = 0u8;
     let mut uv_tl = None;
@@ -290,9 +361,11 @@ fn blend_premul(dst: u32, src: Color32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_solid_rect(
-    fb: &mut [u32],
+    band_fb: &mut [u32],
     fb_w: usize,
+    band_y0: i32,
     (cx0, cy0, cx1, cy1): (i32, i32, i32, i32),
     x0: f32,
     y0: f32,
@@ -314,16 +387,16 @@ fn fill_solid_rect(
     if col.a() == 255 {
         let packed = pack_rgb(col.r(), col.g(), col.b());
         for y in iy0..iy1 {
-            let row_start = y as usize * fb_w + ix0 as usize;
-            let row_end = y as usize * fb_w + ix1 as usize;
-            fb[row_start..row_end].fill(packed);
+            let row_start = (y - band_y0) as usize * fb_w + ix0 as usize;
+            let row_end = (y - band_y0) as usize * fb_w + ix1 as usize;
+            band_fb[row_start..row_end].fill(packed);
         }
     } else {
         for y in iy0..iy1 {
-            let row_start = y as usize * fb_w;
+            let row_start = (y - band_y0) as usize * fb_w;
             for x in ix0..ix1 {
                 let p = row_start + x as usize;
-                fb[p] = blend_premul(fb[p], col);
+                band_fb[p] = blend_premul(band_fb[p], col);
             }
         }
     }
@@ -331,8 +404,9 @@ fn fill_solid_rect(
 
 #[allow(clippy::too_many_arguments)]
 fn fill_textured_rect(
-    fb: &mut [u32],
+    band_fb: &mut [u32],
     fb_w: usize,
+    band_y0: i32,
     (cx0, cy0, cx1, cy1): (i32, i32, i32, i32),
     x0: f32,
     y0: f32,
@@ -370,7 +444,7 @@ fn fill_textured_rect(
         let tv = v0 + fy * dv;
         let ty = ((tv * th).floor() as isize).clamp(0, max_ty as isize) as usize;
         let tex_row = &tex.pixels[ty * tex.width..(ty + 1) * tex.width];
-        let fb_row = y as usize * fb_w;
+        let fb_row = (y - band_y0) as usize * fb_w;
 
         for x in ix0..ix1 {
             let fx = ((x as f32 + 0.5) - x0) * inv_w;
@@ -385,15 +459,16 @@ fn fill_textured_rect(
             }
             let src = mul_color32(tint, texel);
             let p = fb_row + x as usize;
-            fb[p] = blend_premul(fb[p], src);
+            band_fb[p] = blend_premul(band_fb[p], src);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rasterize_triangle(
-    fb: &mut [u32],
+    band_fb: &mut [u32],
     fb_w: usize,
+    band_y0: i32,
     ppp: f32,
     (cx0, cy0, cx1, cy1): (i32, i32, i32, i32),
     v0: &Vertex,
@@ -408,12 +483,23 @@ fn rasterize_triangle(
     let x2 = v2.pos.x * ppp;
     let y2 = v2.pos.y * ppp;
 
+    // Fast vertical band reject BEFORE area/winding setup
+    let min_y = (y0.min(y1).min(y2).floor() as i32).max(cy0);
+    let max_y = (y0.max(y1).max(y2).ceil() as i32).min(cy1);
+    if min_y >= max_y {
+        return;
+    }
+    let min_x = (x0.min(x1).min(x2).floor() as i32).max(cx0);
+    let max_x = (x0.max(x1).max(x2).ceil() as i32).min(cx1);
+    if min_x >= max_x {
+        return;
+    }
+
     let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
     if area.abs() < 1e-4 {
         return;
     }
 
-    // Ensure consistent winding (positive area)
     let (ax, ay, a, bx, by, b, cx, cy, c, area) = if area > 0.0 {
         (x0, y0, v0, x1, y1, v1, x2, y2, v2, area)
     } else {
@@ -421,44 +507,109 @@ fn rasterize_triangle(
     };
     let inv_area = 1.0 / area;
 
-    let min_x = (ax.min(bx).min(cx).floor() as i32).max(cx0);
-    let max_x = (ax.max(bx).max(cx).ceil() as i32).min(cx1);
-    let min_y = (ay.min(by).min(cy).floor() as i32).max(cy0);
-    let max_y = (ay.max(by).max(cy).ceil() as i32).min(cy1);
-    if min_x >= max_x || min_y >= max_y {
-        return;
-    }
-
     let flat_color = a.color == b.color && b.color == c.color;
     let flat_uv = (a.uv.x - b.uv.x).abs() < 1e-6
         && (b.uv.x - c.uv.x).abs() < 1e-6
         && (a.uv.y - b.uv.y).abs() < 1e-6
         && (b.uv.y - c.uv.y).abs() < 1e-6;
     let solid_col = if flat_color && flat_uv {
-        Some(if let Some(t) = tex {
+        let col = if a.uv.x == 0.0 && a.uv.y == 0.0 {
+            a.color
+        } else if let Some(t) = tex {
             mul_color32(a.color, t.sample_nearest(a.uv.x, a.uv.y))
         } else {
             a.color
-        })
+        };
+        if col.a() == 0 {
+            return;
+        }
+        Some(col)
     } else {
         None
     };
 
-    for py in min_y..max_y {
-        let y = py as f32 + 0.5;
-        let row = py as usize * fb_w;
-        for px in min_x..max_x {
-            let x = px as f32 + 0.5;
-            let w0 = (cx - bx) * (y - by) - (cy - by) * (x - bx);
-            let w1 = (ax - cx) * (y - cy) - (ay - cy) * (x - cx);
-            let w2 = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                continue;
-            }
+    // Incremental edge-function deltas (1 add per pixel instead of 6 muls!)
+    let dw0_dx = by - cy;
+    let dw1_dx = cy - ay;
+    let dw2_dx = ay - by;
 
-            let src = if let Some(sc) = solid_col {
-                sc
-            } else {
+    let dw0_dy = cx - bx;
+    let dw1_dy = ax - cx;
+    let dw2_dy = bx - ax;
+
+    let start_x = min_x as f32 + 0.5;
+    let start_y = min_y as f32 + 0.5;
+    let mut w0_row = (cx - bx) * (start_y - by) - (cy - by) * (start_x - bx);
+    let mut w1_row = (ax - cx) * (start_y - cy) - (ay - cy) * (start_x - cx);
+    let mut w2_row = (bx - ax) * (start_y - ay) - (by - ay) * (start_x - ax);
+
+    if let Some(sc) = solid_col {
+        if sc.a() == 255 {
+            let packed = pack_rgb(sc.r(), sc.g(), sc.b());
+            for py in min_y..max_y {
+                let row = (py - band_y0) as usize * fb_w;
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                let mut w2 = w2_row;
+                let mut span_start: Option<usize> = None;
+                let mut span_end = 0usize;
+                for px in min_x..max_x {
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        if span_start.is_none() {
+                            span_start = Some(px as usize);
+                        }
+                        span_end = px as usize + 1;
+                    } else if span_start.is_some() {
+                        break;
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                    w2 += dw2_dx;
+                }
+                if let Some(s0) = span_start {
+                    band_fb[row + s0..row + span_end].fill(packed);
+                }
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
+                w2_row += dw2_dy;
+            }
+        } else {
+            for py in min_y..max_y {
+                let row = (py - band_y0) as usize * fb_w;
+                let mut w0 = w0_row;
+                let mut w1 = w1_row;
+                let mut w2 = w2_row;
+                let mut hit = false;
+                for px in min_x..max_x {
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        hit = true;
+                        let p = row + px as usize;
+                        band_fb[p] = blend_premul(band_fb[p], sc);
+                    } else if hit {
+                        break;
+                    }
+                    w0 += dw0_dx;
+                    w1 += dw1_dx;
+                    w2 += dw2_dx;
+                }
+                w0_row += dw0_dy;
+                w1_row += dw1_dy;
+                w2_row += dw2_dy;
+            }
+        }
+        return;
+    }
+
+    let is_white_uv = flat_uv && a.uv.x == 0.0 && a.uv.y == 0.0;
+    for py in min_y..max_y {
+        let row = (py - band_y0) as usize * fb_w;
+        let mut w0 = w0_row;
+        let mut w1 = w1_row;
+        let mut w2 = w2_row;
+        let mut hit = false;
+        for px in min_x..max_x {
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                hit = true;
                 let l0 = w0 * inv_area;
                 let l1 = w1 * inv_area;
                 let l2 = w2 * inv_area;
@@ -476,17 +627,26 @@ fn rasterize_triangle(
                             .clamp(0.0, 255.0) as u8,
                     )
                 };
-                if let Some(t) = tex {
+                let src = if is_white_uv {
+                    vcol
+                } else if let Some(t) = tex {
                     let u = a.uv.x * l0 + b.uv.x * l1 + c.uv.x * l2;
                     let v = a.uv.y * l0 + b.uv.y * l1 + c.uv.y * l2;
                     mul_color32(vcol, t.sample_nearest(u, v))
                 } else {
                     vcol
-                }
-            };
-
-            let p = row + px as usize;
-            fb[p] = blend_premul(fb[p], src);
+                };
+                let p = row + px as usize;
+                band_fb[p] = blend_premul(band_fb[p], src);
+            } else if hit {
+                break;
+            }
+            w0 += dw0_dx;
+            w1 += dw1_dx;
+            w2 += dw2_dx;
         }
+        w0_row += dw0_dy;
+        w1_row += dw1_dy;
+        w2_row += dw2_dy;
     }
 }
