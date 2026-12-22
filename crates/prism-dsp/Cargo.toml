@@ -1,0 +1,19 @@
+[package]
+name = "prism-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[dependencies]
+prism-core = { path = "../prism-core" }
+prism-vst3 = { path = "../prism-vst3" }
+anyhow.workspace = true
+cpal.workspace = true
+rtrb.workspace = true
+hound.workspace = true
+rustfft.workspace = true
+vorbis_rs.workspace = true
+mp3lame-encoder.workspace = true
+lewton.workspace = true

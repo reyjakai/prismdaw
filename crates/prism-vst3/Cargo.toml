@@ -1,0 +1,19 @@
+[package]
+name = "prism-vst3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[dependencies]
+prism-core = { path = "../prism-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vst3.workspace = true
+libloading.workspace = true
+
+[[bin]]
+name = "prism-vst-bridge"
+path = "src/bin/prism_vst_bridge.rs"

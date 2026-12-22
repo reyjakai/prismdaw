@@ -1,0 +1,11 @@
+/target
+/benchmarks
+/kits
+/songs
+**/*.rs.bk
+*.pdb
+*.wav
+*.mp3
+*.ogg
+*.flp
+*.prismkit

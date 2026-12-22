@@ -1,0 +1,23 @@
+[package]
+name = "prism-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "prismdaw"
+path = "src/main.rs"
+
+[dependencies]
+prism-core = { path = "../prism-core" }
+prism-dsp = { path = "../prism-dsp" }
+prism-vst3 = { path = "../prism-vst3" }
+egui.workspace = true
+egui-winit.workspace = true
+winit.workspace = true
+softbuffer.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

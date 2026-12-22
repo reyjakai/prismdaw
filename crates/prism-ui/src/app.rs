@@ -1,0 +1,1635 @@
+use crate::mixer::{MixerEvent, show_mixer_panel};
+use crate::piano_roll::{PianoRollEvent, PianoRollState};
+use crate::playlist::{PlaylistEvent, PlaylistState};
+use crate::synth_ui::{SynthUiAction, show_instrument_panel};
+use egui::{self, Color32, Rect, Vec2};
+use prism_core::{
+    BuiltinDrum, GlobalVstOverride, InstrumentKind, Pattern, PlaylistClip, PrismSynthParams,
+    Project, SamplerParams, Track, VstBackendMode, VstPluginParams, flp, midi,
+};
+use prism_dsp::{
+    AudioCommand, AudioEngine, ExportFormat, ExportOptions, VstBackendInstance, build_vst_backend,
+    export_project_audio, load_sample_file,
+};
+use prism_vst3::{
+    NativeVstEditorWindow, NativeVstPlugin, ScannedPlugin, VstEditorHandle, capture_flp_all_kits,
+    kit::{CaptureConfig, capture_native_plugin_to_prismkit},
+    scan_system_vst3,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+/// Cross-platform resident RAM usage (MB) for the current PrismDAW process.
+fn current_process_ram_mb() -> Option<f32> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: f32 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024.0);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            PageFaultCount: u32,
+            PeakWorkingSetSize: usize,
+            WorkingSetSize: usize,
+            QuotaPeakPagedPoolUsage: usize,
+            QuotaPagedPoolUsage: usize,
+            QuotaPeakNonPagedPoolUsage: usize,
+            QuotaNonPagedPoolUsage: usize,
+            PagefileUsage: usize,
+            PeakPagefileUsage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            PageFaultCount: 0,
+            PeakWorkingSetSize: 0,
+            WorkingSetSize: 0,
+            QuotaPeakPagedPoolUsage: 0,
+            QuotaPagedPoolUsage: 0,
+            QuotaPeakNonPagedPoolUsage: 0,
+            QuotaNonPagedPoolUsage: 0,
+            PagefileUsage: 0,
+            PeakPagefileUsage: 0,
+        };
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+        };
+        if ok != 0 {
+            Some(counters.WorkingSetSize as f32 / (1024.0 * 1024.0))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+const NEW_TRACK_COLORS: [[u8; 3]; 6] = [
+    [245, 118, 66],
+    [74, 165, 245],
+    [175, 118, 240],
+    [86, 214, 158],
+    [242, 196, 72],
+    [232, 76, 88],
+];
+
+struct VstLoadJob {
+    generation: u64,
+    track_id: u64,
+    label: String,
+    vp: VstPluginParams,
+    eff: VstBackendMode,
+    sample_rate: f32,
+    ordinal: usize,
+    total: usize,
+}
+
+enum BgResult {
+    VstLoaded {
+        generation: u64,
+        track_id: u64,
+        label: String,
+        ordinal: usize,
+        total: usize,
+        backend: Result<VstBackendInstance, String>,
+    },
+    KitCaptured {
+        track_id: u64,
+        kit_path: Result<String, String>,
+    },
+    FlKitsCaptured {
+        flp_path: PathBuf,
+        result: Result<usize, String>,
+    },
+}
+
+fn spawn_vst_loader_worker(
+    bg_tx: Sender<BgResult>,
+    load_gen: Arc<AtomicU64>,
+) -> Sender<VstLoadJob> {
+    let (job_tx, job_rx) = mpsc::channel::<VstLoadJob>();
+    std::thread::spawn(move || {
+        // Initialize COM STA once on the dedicated VST loader thread (required by Kontakt 7,
+        // EastWest Opus, and JUCE VST3/VST2 plugins on Windows!).
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "ole32")]
+            unsafe extern "system" {
+                fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+            }
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            unsafe {
+                let _ = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            }
+        }
+
+        while let Ok(job) = job_rx.recv() {
+            if job.generation != load_gen.load(Ordering::Relaxed) {
+                continue;
+            }
+            let res = build_vst_backend(&job.vp, job.eff, job.sample_rate)
+                .map_err(|e| e.to_string());
+            let _ = bg_tx.send(BgResult::VstLoaded {
+                generation: job.generation,
+                track_id: job.track_id,
+                label: job.label,
+                ordinal: job.ordinal,
+                total: job.total,
+                backend: res,
+            });
+        }
+    });
+    job_tx
+}
+
+pub struct PrismApp {
+    project: Project,
+    engine: AudioEngine,
+    active_track_idx: usize,
+    active_pattern_id: u64,
+    piano_roll: PianoRollState,
+    playlist: PlaylistState,
+    show_playlist: bool,
+    show_mixer: bool,
+    follow_playhead: bool,
+    status_text: String,
+    start_instant: Instant,
+    last_ram_poll: Instant,
+    cached_ram_mb: Option<f32>,
+    current_project_path: Option<PathBuf>,
+    scanned_vst3s: Vec<ScannedPlugin>,
+    bg_tx: Sender<BgResult>,
+    bg_rx: Receiver<BgResult>,
+    vst_load_tx: Sender<VstLoadJob>,
+    vst_load_gen: Arc<AtomicU64>,
+    vst_editor_handles: HashMap<u64, VstEditorHandle>,
+    open_vst_editors: HashMap<u64, NativeVstEditorWindow>,
+    renaming_track_id: Option<u64>,
+    rename_buf: String,
+    pub exit_requested: bool,
+}
+
+impl PrismApp {
+    pub fn new(ctx: &egui::Context) -> Self {
+        // Dark studio theme
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(28, 30, 36);
+        visuals.window_fill = Color32::from_rgb(32, 35, 42);
+        ctx.set_visuals(visuals);
+
+        let project = Project::demo_project();
+        let active_pattern_id = project
+            .tracks
+            .first()
+            .and_then(|t| t.clips.first().map(|c| c.pattern_id))
+            .unwrap_or(1);
+
+        let (engine, status) = match AudioEngine::start(project.clone()) {
+            Ok(eng) => {
+                let msg = format!(
+                    "{} ({:.0} BPM) ready on {}  |  Press Space to play!",
+                    project.name, project.bpm, eng.device_name
+                );
+                (eng, msg)
+            }
+            Err(e) => (
+                AudioEngine::dummy(),
+                format!("No live audio output ({e}); offline WAV/OGG/MP3 export still works."),
+            ),
+        };
+
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let vst_load_gen = Arc::new(AtomicU64::new(1));
+        let vst_load_tx = spawn_vst_loader_worker(bg_tx.clone(), Arc::clone(&vst_load_gen));
+        let scanned_vst3s = scan_system_vst3();
+
+        let mut app = Self {
+            project,
+            engine,
+            active_track_idx: 0,
+            active_pattern_id,
+            piano_roll: PianoRollState::default(),
+            playlist: PlaylistState::default(),
+            show_playlist: true,
+            show_mixer: true,
+            follow_playhead: true,
+            status_text: status,
+            start_instant: Instant::now(),
+            last_ram_poll: Instant::now(),
+            cached_ram_mb: current_process_ram_mb(),
+            current_project_path: None,
+            scanned_vst3s,
+            bg_tx,
+            bg_rx,
+            vst_load_tx,
+            vst_load_gen,
+            vst_editor_handles: HashMap::new(),
+            open_vst_editors: HashMap::new(),
+            renaming_track_id: None,
+            rename_buf: String::new(),
+            exit_requested: false,
+        };
+
+        // Optional CLI argument: `prismdaw path/to/song.flp` or `prismdaw path/to/song.prism.json`
+        if let Some(arg) = std::env::args().nth(1) {
+            let p = PathBuf::from(arg);
+            if p.exists() {
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "flp" {
+                    app.import_flp_path(&p);
+                } else if ext == "json" {
+                    app.open_project_path(&p);
+                }
+            }
+        }
+
+        app
+    }
+
+    fn reload_vst_track_async(&mut self, track_id: u64, vp: VstPluginParams) {
+        self.open_vst_editors.remove(&track_id);
+        self.vst_editor_handles.remove(&track_id);
+        let eff = self.project.global_vst_mode.resolve(vp.mode);
+        let generation = self.vst_load_gen.load(Ordering::Relaxed);
+        let label = format!("{} [{}]", vp.plugin_name, eff.label());
+        self.status_text = format!("Loading {label}...");
+        let _ = self.vst_load_tx.send(VstLoadJob {
+            generation,
+            track_id,
+            label,
+            vp,
+            eff,
+            sample_rate: self.engine.sample_rate,
+            ordinal: 1,
+            total: 1,
+        });
+    }
+
+    fn reload_all_vst_tracks(&mut self) {
+        self.open_vst_editors.clear();
+        self.vst_editor_handles.clear();
+        let generation = self.vst_load_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let targets: Vec<(u64, String, VstPluginParams)> = self
+            .project
+            .tracks
+            .iter()
+            .filter_map(|t| match &t.instrument {
+                InstrumentKind::VstPlugin(v) => Some((t.id, t.name.clone(), v.clone())),
+                _ => None,
+            })
+            .collect();
+        let total = targets.len();
+        if total == 0 {
+            return;
+        }
+        self.status_text = format!("Loading {total} VST track(s) sequentially...");
+        for (i, (tid, tname, vp)) in targets.into_iter().enumerate() {
+            let eff = self.project.global_vst_mode.resolve(vp.mode);
+            let label = format!("{tname} ({}) [{}]", vp.plugin_name, eff.label());
+            let _ = self.vst_load_tx.send(VstLoadJob {
+                generation,
+                track_id: tid,
+                label,
+                vp,
+                eff,
+                sample_rate: self.engine.sample_rate,
+                ordinal: i + 1,
+                total,
+            });
+        }
+    }
+
+    fn capture_vst_to_kit_async(&mut self, track_id: u64, vp: VstPluginParams) {
+        let slug: String = vp
+            .plugin_name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let out_path = PathBuf::from("kits").join(format!("{slug}.prismkit"));
+        let sr = self.engine.sample_rate as u32;
+        let tx = self.bg_tx.clone();
+        self.status_text = format!(
+            "Auto-sampling '{}' to {} (runs in background)...",
+            vp.plugin_name,
+            out_path.display()
+        );
+
+        std::thread::spawn(move || {
+            let res: Result<String, String> = (|| {
+                if !std::path::Path::new(&vp.vst3_path).exists() {
+                    return Err(format!("Local VST3 not found at '{}'", vp.vst3_path));
+                }
+                let mut plugin =
+                    NativeVstPlugin::load(std::path::Path::new(&vp.vst3_path), sr as f64, 512)
+                        .map_err(|e| e.to_string())?;
+                if let Some(state_bytes) = vp.decode_state_bytes() {
+                    let _ = plugin.set_state(&state_bytes);
+                }
+                let cfg = if vp.is_drum_kit {
+                    CaptureConfig::drum_kit(&vp.plugin_name)
+                } else if vp.plugin_name.to_lowercase().contains("odin") {
+                    CaptureConfig::odin_iii(&vp.plugin_name, vec![13, 14, 15, 22, 26, 29, 32])
+                } else {
+                    CaptureConfig::melodic(&vp.plugin_name, 36, 84, 2)
+                };
+                let kit =
+                    capture_native_plugin_to_prismkit(&mut plugin, &cfg).map_err(|e| e.to_string())?;
+                kit.save(&out_path).map_err(|e| e.to_string())?;
+                Ok(out_path.to_string_lossy().to_string())
+            })();
+            let _ = tx.send(BgResult::KitCaptured {
+                track_id,
+                kit_path: res,
+            });
+        });
+    }
+
+    fn poll_bg_results(&mut self) {
+        let mut need_sync = false;
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgResult::VstLoaded {
+                    generation,
+                    track_id,
+                    label,
+                    ordinal,
+                    total,
+                    backend,
+                } => {
+                    if generation != self.vst_load_gen.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    match backend {
+                        Ok(inst) => {
+                            if let Some(h) = inst.editor_handle() {
+                                self.vst_editor_handles.insert(track_id, h);
+                            } else {
+                                self.vst_editor_handles.remove(&track_id);
+                            }
+                            self.engine.send(AudioCommand::SetVstBackend {
+                                track_id,
+                                backend: Box::new(inst),
+                            });
+                            self.status_text = if total > 1 {
+                                format!("Loaded ({ordinal}/{total}): {label}")
+                            } else {
+                                format!("Loaded {label}")
+                            };
+                        }
+                        Err(e) => {
+                            self.vst_editor_handles.remove(&track_id);
+                            self.status_text = format!("Failed loading {label}: {e}");
+                        }
+                    }
+                }
+                BgResult::KitCaptured { track_id, kit_path } => match kit_path {
+                    Ok(kp) => {
+                        let mut reload_spec = None;
+                        if let Some(t) = self.project.tracks.iter_mut().find(|t| t.id == track_id)
+                            && let InstrumentKind::VstPlugin(vp) = &mut t.instrument
+                        {
+                            vp.kit_path = Some(kp.clone());
+                            vp.mode = VstBackendMode::PortableKit;
+                            reload_spec = Some(vp.clone());
+                            need_sync = true;
+                        }
+                        self.status_text = format!("Captured portable .prismkit -> {kp}");
+                        if let Some(vp) = reload_spec {
+                            self.reload_vst_track_async(track_id, vp);
+                        }
+                    }
+                    Err(e) => {
+                        self.status_text = format!("Capture .prismkit failed: {e}");
+                    }
+                },
+                BgResult::FlKitsCaptured { flp_path, result } => match result {
+                    Ok(count) => {
+                        self.import_flp_path(&flp_path);
+                        self.status_text = format!(
+                            "Captured {count} FL-native .prismkit(s) via FL64.exe & loaded '{}'!",
+                            self.project.name
+                        );
+                    }
+                    Err(e) => {
+                        self.status_text = format!("FL-native capture failed: {e}");
+                    }
+                },
+            }
+        }
+        if need_sync {
+            self.sync_project();
+        }
+    }
+
+    fn sync_project(&mut self) {
+        self.engine
+            .send(AudioCommand::UpdateProject(Box::new(self.project.clone())));
+    }
+
+    fn ensure_valid_selection(&mut self) {
+        if self.project.tracks.is_empty() {
+            self.active_track_idx = 0;
+            return;
+        }
+        if self.active_track_idx >= self.project.tracks.len() {
+            self.active_track_idx = self.project.tracks.len() - 1;
+        }
+        if self.project.pattern(self.active_pattern_id).is_none() {
+            self.active_pattern_id = self.project.tracks[self.active_track_idx]
+                .clips
+                .first()
+                .map(|c| c.pattern_id)
+                .or_else(|| self.project.patterns.first().map(|p| p.id))
+                .unwrap_or(1);
+        }
+    }
+
+    fn select_track(&mut self, idx: usize) {
+        if idx < self.project.tracks.len() {
+            self.active_track_idx = idx;
+            if let Some(clip) = self.project.tracks[idx].clips.first() {
+                self.active_pattern_id = clip.pattern_id;
+            }
+        }
+    }
+
+    fn add_vst_track(&mut self) {
+        let count = self.project.tracks.len();
+        let color = NEW_TRACK_COLORS[count % NEW_TRACK_COLORS.len()];
+        let (pname, ppath, is_drum) = if let Some(first) = self
+            .scanned_vst3s
+            .iter()
+            .find(|p| p.name.to_lowercase().contains("odin"))
+            .or_else(|| self.scanned_vst3s.first())
+        {
+            (
+                first.name.clone(),
+                first.path.to_string_lossy().to_string(),
+                first.name.to_lowercase().contains("drum"),
+            )
+        } else {
+            (
+                "Odin III".into(),
+                r"C:\Program Files\Common Files\VST3\Odin III.vst3".into(),
+                false,
+            )
+        };
+        let mode = if std::path::Path::new(&ppath).exists() {
+            VstBackendMode::NativeVst3
+        } else {
+            VstBackendMode::PortableKit
+        };
+        let vp = VstPluginParams {
+            plugin_name: pname.clone(),
+            vst3_path: ppath,
+            kit_path: None,
+            is_drum_kit: is_drum,
+            mode,
+            vst3_state_hex: None,
+        };
+        let pat_id = self.project.alloc_id();
+        self.project
+            .patterns
+            .push(Pattern::new(pat_id, format!("{pname} Pat"), 16.0));
+        let clip_id = self.project.alloc_id();
+        let track_id = self.project.alloc_id();
+        self.project.tracks.push(Track {
+            id: track_id,
+            name: pname,
+            color,
+            instrument: InstrumentKind::VstPlugin(vp.clone()),
+            volume: 0.78,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            fx: prism_core::TrackFxParams::default(),
+            clips: vec![PlaylistClip {
+                id: clip_id,
+                pattern_id: pat_id,
+                start_beat: 0.0,
+                length_beats: 16.0,
+            }],
+        });
+        self.active_track_idx = self.project.tracks.len() - 1;
+        self.active_pattern_id = pat_id;
+        self.sync_project();
+        self.reload_vst_track_async(track_id, vp);
+    }
+
+    fn add_track(&mut self, is_sampler: bool) {
+        let count = self.project.tracks.len();
+        let color = NEW_TRACK_COLORS[count % NEW_TRACK_COLORS.len()];
+        let name = if is_sampler {
+            format!("Drum {}", count + 1)
+        } else {
+            format!("Prism {}", count + 1)
+        };
+        let instrument = if is_sampler {
+            InstrumentKind::Sampler(SamplerParams::drum(BuiltinDrum::Snare, None))
+        } else {
+            InstrumentKind::PrismSynth(PrismSynthParams::preset_truckin_lead())
+        };
+
+        let pat_id = self.project.alloc_id();
+        self.project
+            .patterns
+            .push(Pattern::new(pat_id, format!("{name} Pat"), 16.0));
+        let clip_id = self.project.alloc_id();
+        let track_id = self.project.alloc_id();
+        self.project.tracks.push(Track {
+            id: track_id,
+            name,
+            color,
+            instrument,
+            volume: 0.80,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            fx: prism_core::TrackFxParams::default(),
+            clips: vec![PlaylistClip {
+                id: clip_id,
+                pattern_id: pat_id,
+                start_beat: 0.0,
+                length_beats: 16.0,
+            }],
+        });
+        self.active_track_idx = self.project.tracks.len() - 1;
+        self.active_pattern_id = pat_id;
+        self.sync_project();
+    }
+
+    fn do_export_audio(&mut self, format: ExportFormat) {
+        let (ext, filter_name) = match format {
+            ExportFormat::Wav24 => ("wav", "WAV Audio (24-bit)"),
+            ExportFormat::OggVorbis => ("ogg", "OGG Vorbis"),
+            ExportFormat::Mp3 => ("mp3", "MP3 Audio (320 kbps)"),
+        };
+        let default_file = format!("{}.{ext}", self.project.name.replace(' ', "_"));
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_file)
+            .add_filter(filter_name, &[ext])
+            .save_file()
+        {
+            let opts = ExportOptions {
+                format,
+                sample_rate: 44100,
+                tail_seconds: 1.5,
+            };
+            match export_project_audio(&self.project, &path, opts) {
+                Ok(()) => {
+                    self.status_text = format!("Exported {filter_name}: {}", path.display());
+                }
+                Err(e) => {
+                    self.status_text = format!("Export failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn import_flp_path(&mut self, path: &std::path::Path) {
+        match flp::import_flp_file(path) {
+            Ok(proj) => {
+                let count = proj.tracks.len();
+                let notes: usize = proj.patterns.iter().map(|p| p.notes.len()).sum();
+                self.engine.send(AudioCommand::StopAndRewind);
+                self.project = proj;
+                self.active_track_idx = 0;
+                self.ensure_valid_selection();
+                self.current_project_path = None;
+                self.sync_project();
+                self.reload_all_vst_tracks();
+                self.status_text = format!(
+                    "Imported FLP ({count} tracks, {notes} notes, {:.1} BPM): {}",
+                    self.project.bpm,
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.status_text = format!("FLP import error: {e}");
+            }
+        }
+    }
+
+    fn do_import_flp(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("FL Studio Project", &["flp"])
+            .pick_file()
+        {
+            self.import_flp_path(&path);
+        }
+    }
+
+    fn do_capture_fl_native_kits(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("FL Studio Project", &["flp"])
+            .pick_file()
+        {
+            self.status_text = format!(
+                "Importing & auto-capturing all VST + FL-native kits for {}...",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or(".flp")
+            );
+            let tx = self.bg_tx.clone();
+            std::thread::spawn(move || {
+                let res = capture_flp_all_kits(&path, std::path::Path::new("kits"), false)
+                    .map(|v| v.len())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgResult::FlKitsCaptured {
+                    flp_path: path,
+                    result: res,
+                });
+            });
+        }
+    }
+
+    fn do_import_midi(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Standard MIDI File", &["mid", "midi"])
+            .pick_file()
+        {
+            match midi::import_midi_file(&path) {
+                Ok(proj) => {
+                    let count = proj.tracks.len();
+                    self.engine.send(AudioCommand::StopAndRewind);
+                    self.project = proj;
+                    self.active_track_idx = 0;
+                    self.active_pattern_id = self
+                        .project
+                        .tracks
+                        .first()
+                        .and_then(|t| t.clips.first().map(|c| c.pattern_id))
+                        .unwrap_or(1);
+                    self.current_project_path = None;
+                    self.sync_project();
+                    self.status_text = format!(
+                        "Imported MIDI ({count} tracks, {:.1} BPM): {}",
+                        self.project.bpm,
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_text = format!("MIDI import error: {e}");
+                }
+            }
+        }
+    }
+
+    fn do_export_midi(&mut self) {
+        let default_file = format!("{}.mid", self.project.name.replace(' ', "_"));
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_file)
+            .add_filter("Standard MIDI File", &["mid"])
+            .save_file()
+        {
+            match midi::export_midi_file(&self.project, &path) {
+                Ok(()) => self.status_text = format!("Exported MIDI: {}", path.display()),
+                Err(e) => self.status_text = format!("MIDI export error: {e}"),
+            }
+        }
+    }
+
+    fn open_vst_editor(&mut self, track_id: u64) {
+        if let Some(win) = self.open_vst_editors.get(&track_id) {
+            win.bring_to_front();
+            return;
+        }
+        let Some(handle) = self.vst_editor_handles.get(&track_id).cloned() else {
+            self.status_text = "Native VST plugin is still loading (or in Portable Kit mode).".into();
+            return;
+        };
+        let title = self
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .map(|t| match &t.instrument {
+                InstrumentKind::VstPlugin(v) => format!("{} — {} (PrismDAW)", t.name, v.plugin_name),
+                _ => format!("{} (PrismDAW)", t.name),
+            })
+            .unwrap_or_else(|| "VST Plugin Editor (PrismDAW)".into());
+        match NativeVstEditorWindow::open(handle, &title) {
+            Ok(win) => {
+                self.open_vst_editors.insert(track_id, win);
+                self.status_text = format!("Opened native plugin GUI: {title}");
+            }
+            Err(e) => {
+                self.status_text = format!("Could not open plugin GUI: {e}");
+            }
+        }
+    }
+
+    fn sync_vst_state(&mut self, track_id: u64) -> bool {
+        let Some(handle) = self.vst_editor_handles.get(&track_id) else {
+            return false;
+        };
+        if let Some(bytes) = handle.capture_state()
+            && !bytes.is_empty()
+            && let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == track_id)
+            && let InstrumentKind::VstPlugin(vp) = &mut track.instrument
+        {
+            vp.vst3_state_hex = Some(VstPluginParams::encode_state_hex(&bytes));
+            return true;
+        }
+        false
+    }
+
+    fn sync_all_vst_states(&mut self) {
+        let ids: Vec<u64> = self.vst_editor_handles.keys().copied().collect();
+        for id in ids {
+            let _ = self.sync_vst_state(id);
+        }
+    }
+
+    fn poll_open_vst_editors(&mut self) {
+        let closed_ids: Vec<u64> = self
+            .open_vst_editors
+            .iter_mut()
+            .filter_map(|(&tid, win)| if win.poll() { None } else { Some(tid) })
+            .collect();
+        let mut any_synced = false;
+        for tid in closed_ids {
+            if let Some(win) = self.open_vst_editors.remove(&tid) {
+                if let Some(bytes) = win.capture_state()
+                    && !bytes.is_empty()
+                    && let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == tid)
+                    && let InstrumentKind::VstPlugin(vp) = &mut track.instrument
+                {
+                    vp.vst3_state_hex = Some(VstPluginParams::encode_state_hex(&bytes));
+                    any_synced = true;
+                }
+                drop(win);
+            }
+        }
+        if any_synced {
+            self.sync_project();
+            self.status_text = "Closed plugin GUI & saved updated preset state.".into();
+        }
+    }
+
+    fn do_new_project(&mut self) {
+        self.open_vst_editors.clear();
+        self.vst_editor_handles.clear();
+        self.renaming_track_id = None;
+        self.engine.send(AudioCommand::StopAndRewind);
+        self.project = Project::new_empty();
+        self.active_track_idx = 0;
+        self.current_project_path = None;
+        self.ensure_valid_selection();
+        self.sync_project();
+        self.status_text = "Created new empty project.".into();
+    }
+
+    fn do_save_project(&mut self) {
+        self.sync_all_vst_states();
+        let default_file = format!("{}.prism.json", self.project.name.replace(' ', "_"));
+        let target = self.current_project_path.clone().or_else(|| {
+            rfd::FileDialog::new()
+                .set_file_name(&default_file)
+                .add_filter("PrismDAW Project", &["json"])
+                .save_file()
+        });
+        if let Some(path) = target {
+            match serde_json::to_string_pretty(&self.project) {
+                Ok(json) => match std::fs::write(&path, json) {
+                    Ok(()) => {
+                        self.current_project_path = Some(path.clone());
+                        self.status_text = format!("Saved project: {}", path.display());
+                    }
+                    Err(e) => self.status_text = format!("Save error: {e}"),
+                },
+                Err(e) => self.status_text = format!("Serialize error: {e}"),
+            }
+        }
+    }
+
+    fn do_save_project_as(&mut self) {
+        self.current_project_path = None;
+        self.do_save_project();
+    }
+
+    fn open_project_path(&mut self, path: &std::path::Path) {
+        match std::fs::read_to_string(path)
+            .and_then(|s| serde_json::from_str::<Project>(&s).map_err(std::io::Error::other))
+        {
+            Ok(proj) => {
+                self.engine.send(AudioCommand::StopAndRewind);
+                self.project = proj;
+                self.active_track_idx = 0;
+                self.ensure_valid_selection();
+                self.current_project_path = Some(path.to_path_buf());
+                self.sync_project();
+                self.reload_all_vst_tracks();
+                self.status_text = format!("Opened project: {}", path.display());
+            }
+            Err(e) => self.status_text = format!("Open error: {e}"),
+        }
+    }
+
+    fn do_open_project(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PrismDAW Project", &["json"])
+            .pick_file()
+        {
+            self.open_project_path(&path);
+        }
+    }
+}
+
+impl PrismApp {
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        self.poll_bg_results();
+        self.poll_open_vst_editors();
+        let playing = self.engine.is_playing();
+        let playhead_beat = self.engine.playhead_beat();
+        let (peak_l, peak_r) = self.engine.master_peaks();
+
+        // Keep UI smooth during playback or while a native VST GUI is open, and low-power when idle
+        let repaint_ms = if playing {
+            33
+        } else if !self.open_vst_editors.is_empty() {
+            40
+        } else {
+            250
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
+
+        // Global FL-style keyboard shortcuts (when not typing in a text box)
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                self.engine.send(AudioCommand::SetPlaying(!playing));
+            }
+            if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::N)) {
+                self.do_new_project();
+            }
+            if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::O)) {
+                self.do_open_project();
+            }
+            if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::I)) {
+                self.do_import_flp();
+            }
+            if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::S)) {
+                if ctx.input(|i| i.modifiers.shift) {
+                    self.do_save_project_as();
+                } else {
+                    self.do_save_project();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F2))
+                && let Some(t) = self.project.tracks.get(self.active_track_idx)
+            {
+                self.renaming_track_id = Some(t.id);
+                self.rename_buf = t.name.clone();
+            }
+        }
+
+        // --- TOP FL-STYLE MENU BAR (File / Add / View) ---
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New Project  (Ctrl+N)").clicked() {
+                        self.do_new_project();
+                        ui.close_menu();
+                    }
+                    if ui.button("Open Project (.prism.json)...  (Ctrl+O)").clicked() {
+                        self.do_open_project();
+                        ui.close_menu();
+                    }
+                    if ui.button("Save Project  (Ctrl+S)").clicked() {
+                        self.do_save_project();
+                        ui.close_menu();
+                    }
+                    if ui.button("Save Project As...  (Ctrl+Shift+S)").clicked() {
+                        self.do_save_project_as();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Import FL Studio Project (.flp)...  (Ctrl+I)").clicked() {
+                        self.do_import_flp();
+                        ui.close_menu();
+                    }
+                    if ui.button("Import & Capture Portable Kits (.flp)...").clicked() {
+                        self.do_capture_fl_native_kits();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Import MIDI (.mid)...").clicked() {
+                        self.do_import_midi();
+                        ui.close_menu();
+                    }
+                    if ui.button("Export MIDI (.mid)...").clicked() {
+                        self.do_export_midi();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.menu_button("Export Audio", |ui| {
+                        if ui.button("WAV (24-bit)...").clicked() {
+                            self.do_export_audio(ExportFormat::Wav24);
+                            ui.close_menu();
+                        }
+                        if ui.button("OGG Vorbis...").clicked() {
+                            self.do_export_audio(ExportFormat::OggVorbis);
+                            ui.close_menu();
+                        }
+                        if ui.button("MP3 (320 kbps)...").clicked() {
+                            self.do_export_audio(ExportFormat::Mp3);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("Load Demo Project").clicked() {
+                        self.open_vst_editors.clear();
+                        self.vst_editor_handles.clear();
+                        self.engine.send(AudioCommand::StopAndRewind);
+                        self.project = Project::demo_project();
+                        self.active_track_idx = 0;
+                        self.current_project_path = None;
+                        self.ensure_valid_selection();
+                        self.sync_project();
+                        self.status_text = format!("Loaded demo '{}' ({:.0} BPM)!", self.project.name, self.project.bpm);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        self.open_vst_editors.clear();
+                        self.exit_requested = true;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Add", |ui| {
+                    if ui.button("PrismSynth Track").clicked() {
+                        self.add_track(false);
+                        ui.close_menu();
+                    }
+                    if ui.button("Sampler / Drum Track").clicked() {
+                        self.add_track(true);
+                        ui.close_menu();
+                    }
+                    if ui.button("VST3 / VST2 Plugin Track").clicked() {
+                        self.add_vst_track();
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("View", |ui| {
+                    ui.checkbox(&mut self.show_playlist, "Playlist");
+                    ui.checkbox(&mut self.show_mixer, "Mixer Console");
+                    ui.checkbox(&mut self.follow_playhead, "Follow Playhead");
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{}  —  {:.1} BPM", self.project.name, self.project.bpm))
+                            .small()
+                            .color(Color32::from_gray(165)),
+                    );
+                });
+            });
+        });
+
+        // --- TOP TRANSPORT BAR ---
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("PRISMDAW")
+                        .strong()
+                        .size(15.0)
+                        .color(Color32::from_rgb(255, 148, 70)),
+                );
+                ui.separator();
+
+                // Transport buttons
+                let play_label = if playing { "⏸ Pause" } else { "▶ Play" };
+                let play_btn = egui::Button::new(play_label).fill(if playing {
+                    Color32::from_rgb(45, 130, 82)
+                } else {
+                    Color32::from_rgb(52, 56, 66)
+                });
+                if ui.add(play_btn).clicked() {
+                    self.engine.send(AudioCommand::SetPlaying(!playing));
+                }
+                if ui.button("⏹ Stop").clicked() {
+                    self.engine.send(AudioCommand::StopAndRewind);
+                }
+
+                // Loop toggle + end beat
+                let mut proj_dirty = false;
+                proj_dirty |= ui.checkbox(&mut self.project.loop_enabled, "Loop").changed();
+                if self.project.loop_enabled {
+                    ui.label("Bars:");
+                    let mut bars = (self.project.loop_end_beat / 4.0).round().max(1.0) as i32;
+                    if ui.add(egui::DragValue::new(&mut bars).range(1..=512)).changed() {
+                        self.project.loop_end_beat = bars as f64 * 4.0;
+                        proj_dirty = true;
+                    }
+                }
+
+                ui.separator();
+                ui.label("BPM:");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.project.bpm)
+                            .speed(0.5)
+                            .range(20.0..=522.0)
+                            .fixed_decimals(1),
+                    )
+                    .changed()
+                {
+                    proj_dirty = true;
+                }
+
+                // Bar:Beat clock
+                let bar = (playhead_beat / 4.0).floor() as i32 + 1;
+                let beat = (playhead_beat % 4.0).floor() as i32 + 1;
+                let sub = ((playhead_beat.fract() * 4.0).floor() as i32) + 1;
+                ui.label(
+                    egui::RichText::new(format!("{bar:02}:{beat}:{sub}"))
+                        .monospace()
+                        .size(14.0)
+                        .color(Color32::from_rgb(120, 240, 170)),
+                );
+
+                // Compact Stereo Master Meter
+                let (m_rect, _) = ui.allocate_exact_size(Vec2::new(66.0, 16.0), egui::Sense::hover());
+                let mp = ui.painter_at(m_rect);
+                mp.rect_filled(m_rect, 2.0, Color32::from_rgb(18, 20, 24));
+                let draw_bar = |y0: f32, y1: f32, v: f32| {
+                    let w = v.clamp(0.0, 1.0) * (m_rect.width() - 2.0);
+                    let col = if v > 0.90 {
+                        Color32::from_rgb(245, 70, 70)
+                    } else if v > 0.70 {
+                        Color32::from_rgb(245, 195, 65)
+                    } else {
+                        Color32::from_rgb(80, 225, 130)
+                    };
+                    mp.rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(m_rect.min.x + 1.0, y0),
+                            egui::pos2(m_rect.min.x + 1.0 + w, y1),
+                        ),
+                        1.0,
+                        col,
+                    );
+                };
+                draw_bar(m_rect.min.y + 2.0, m_rect.center().y - 1.0, peak_l);
+                draw_bar(m_rect.center().y + 1.0, m_rect.max.y - 2.0, peak_r);
+
+                ui.separator();
+                let mut vst_mode_changed = false;
+                egui::ComboBox::from_id_salt("global_vst_mode")
+                    .width(120.0)
+                    .selected_text(self.project.global_vst_mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            GlobalVstOverride::PerTrack,
+                            GlobalVstOverride::ForceNativeVst3,
+                            GlobalVstOverride::ForcePortableKit,
+                        ] {
+                            if ui
+                                .selectable_value(&mut self.project.global_vst_mode, m, m.label())
+                                .changed()
+                            {
+                                vst_mode_changed = true;
+                            }
+                        }
+                    });
+                if vst_mode_changed {
+                    proj_dirty = true;
+                    self.reload_all_vst_tracks();
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut self.show_mixer, "Mixer");
+                    ui.checkbox(&mut self.show_playlist, "Playlist");
+                    ui.checkbox(&mut self.follow_playhead, "Follow")
+                        .on_hover_text("Auto-scroll Piano Roll & Playlist to follow playhead (FL-style)");
+                });
+
+                if proj_dirty {
+                    self.sync_project();
+                }
+            });
+            ui.add_space(2.0);
+        });
+
+        // Refresh RAM telemetry once per second
+        if self.last_ram_poll.elapsed().as_secs_f32() >= 1.0 {
+            self.cached_ram_mb = current_process_ram_mb();
+            self.last_ram_poll = Instant::now();
+        }
+
+        // --- BOTTOM STATUS BAR ---
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&self.status_text).small().color(Color32::from_gray(190)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let bf = self.engine.buffer_frames();
+                    let audio_info = if bf > 0 {
+                        let ms = (bf as f32 / self.engine.sample_rate.max(1.0)) * 1000.0;
+                        format!("{:.0} Hz | {} frames ({:.1} ms)", self.engine.sample_rate, bf, ms)
+                    } else {
+                        format!("{:.0} Hz", self.engine.sample_rate)
+                    };
+                    let ram_info = match self.cached_ram_mb {
+                        Some(mb) => format!("RAM: {mb:.1} MB  |  {audio_info}"),
+                        None => audio_info,
+                    };
+                    ui.label(egui::RichText::new(ram_info).small().monospace().color(Color32::from_gray(155)));
+                });
+            });
+        });
+
+        // --- BOTTOM MIXER CONSOLE (Per-track faders, meters, pan, M/S + Master) ---
+        if self.show_mixer {
+            egui::TopBottomPanel::bottom("mixer_panel")
+                .resizable(true)
+                .default_height(198.0)
+                .height_range(172.0..=260.0)
+                .show(ctx, |ui| {
+                    self.ensure_valid_selection();
+                    let events = show_mixer_panel(
+                        ui,
+                        &mut self.project,
+                        &self.engine,
+                        self.active_track_idx,
+                    );
+                    let mut dirty = false;
+                    for ev in events {
+                        match ev {
+                            MixerEvent::SelectTrack(idx) => self.select_track(idx),
+                            MixerEvent::ProjectModified => dirty = true,
+                        }
+                    }
+                    if dirty {
+                        self.sync_project();
+                    }
+                });
+        }
+
+        // --- LEFT TRACKS / CHANNEL RACK PANEL ---
+        egui::SidePanel::left("tracks_panel")
+            .resizable(true)
+            .default_width(292.0)
+            .width_range(245.0..=440.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("TRACKS").strong());
+                    ui.add_space(4.0);
+                    if ui.small_button("+Synth").clicked() {
+                        self.add_track(false);
+                    }
+                    if ui.small_button("+Drum").clicked() {
+                        self.add_track(true);
+                    }
+                    if ui.small_button("+VST").clicked() {
+                        self.add_vst_track();
+                    }
+                });
+                ui.separator();
+
+                let mut track_to_select: Option<usize> = None;
+                let mut track_to_delete: Option<usize> = None;
+                let mut track_to_open_gui: Option<u64> = None;
+                let mut start_rename: Option<(u64, String)> = None;
+                let mut finish_rename = false;
+                let mut cancel_rename = false;
+                let mut dirty = false;
+
+                let card_w = (ui.available_width() - 12.0).max(210.0);
+                let inner_w = (card_w - 16.0).max(190.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(card_w);
+                    for (idx, track) in self.project.tracks.iter_mut().enumerate() {
+                        let tid = track.id;
+                        let selected = idx == self.active_track_idx;
+                        let frame_bg = if selected {
+                            Color32::from_rgb(46, 53, 68)
+                        } else {
+                            Color32::from_rgb(33, 36, 43)
+                        };
+                        let border_col = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
+                        let is_vst = matches!(track.instrument, InstrumentKind::VstPlugin(_));
+                        let editor_ready = self
+                            .vst_editor_handles
+                            .get(&tid)
+                            .is_some_and(|h| h.is_alive() && h.is_supported());
+                        let editor_open = self.open_vst_editors.contains_key(&tid);
+                        let inst_badge = match &track.instrument {
+                            InstrumentKind::VstPlugin(v) => v.plugin_name.clone(),
+                            InstrumentKind::PrismSynth(p) => p.preset_name.clone(),
+                            InstrumentKind::Sampler(_) => "Sampler".into(),
+                        };
+
+                        let frame_resp = egui::Frame::NONE
+                            .fill(frame_bg)
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(8, 7))
+                            .stroke(egui::Stroke::new(
+                                if selected { 1.8_f32 } else { 0.8_f32 },
+                                if selected { border_col } else { Color32::from_gray(55) },
+                            ))
+                            .show(ui, |ui| {
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
+
+                                // Row 1: Color indicator + Track name (click anywhere to select; right-click or F2 to rename!)
+                                ui.horizontal(|ui| {
+                                    let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 16.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(dot, 2.0, border_col);
+
+                                    if self.renaming_track_id == Some(tid) {
+                                        let te = ui.add(
+                                            egui::TextEdit::singleline(&mut self.rename_buf)
+                                                .desired_width((inner_w - 108.0).max(90.0)),
+                                        );
+                                        te.request_focus();
+                                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) || te.lost_focus() {
+                                            if !self.rename_buf.trim().is_empty() {
+                                                track.name = self.rename_buf.trim().to_string();
+                                                dirty = true;
+                                            }
+                                            finish_rename = true;
+                                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                            cancel_rename = true;
+                                        }
+                                    } else {
+                                        let name_w = (inner_w - if is_vst { 126.0 } else { 92.0 }).max(80.0);
+                                        let name_resp = ui
+                                            .allocate_ui_with_layout(
+                                                Vec2::new(name_w, 18.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&track.name)
+                                                                .strong()
+                                                                .color(if selected {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    Color32::from_gray(220)
+                                                                }),
+                                                        )
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                    )
+                                                },
+                                            )
+                                            .inner;
+                                        if name_resp.clicked() {
+                                            track_to_select = Some(idx);
+                                        }
+                                        name_resp.context_menu(|ui| {
+                                            if ui.button("Rename Track...  (F2)").clicked() {
+                                                start_rename = Some((tid, track.name.clone()));
+                                                ui.close_menu();
+                                            }
+                                            if is_vst && editor_ready && ui.button("Open Native Plugin GUI").clicked() {
+                                                track_to_open_gui = Some(tid);
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("×").on_hover_text("Delete track").clicked() {
+                                            track_to_delete = Some(idx);
+                                        }
+                                        let solo_btn = egui::Button::new("S").fill(if track.solo {
+                                            Color32::from_rgb(215, 165, 45)
+                                        } else {
+                                            Color32::from_rgb(48, 52, 62)
+                                        });
+                                        if ui.add(solo_btn).clicked() {
+                                            track.solo = !track.solo;
+                                            dirty = true;
+                                        }
+                                        let mute_btn = egui::Button::new("M").fill(if track.mute {
+                                            Color32::from_rgb(195, 58, 58)
+                                        } else {
+                                            Color32::from_rgb(48, 52, 62)
+                                        });
+                                        if ui.add(mute_btn).clicked() {
+                                            track.mute = !track.mute;
+                                            dirty = true;
+                                        }
+                                        if is_vst {
+                                            let gui_btn = egui::Button::new(
+                                                egui::RichText::new("GUI").small().strong(),
+                                            )
+                                            .fill(if editor_open {
+                                                Color32::from_rgb(46, 138, 92)
+                                            } else if editor_ready {
+                                                Color32::from_rgb(56, 114, 175)
+                                            } else {
+                                                Color32::from_rgb(45, 48, 56)
+                                            });
+                                            if ui
+                                                .add_enabled(editor_ready, gui_btn)
+                                                .on_hover_text("Open native VST plugin window")
+                                                .clicked()
+                                            {
+                                                track_to_select = Some(idx);
+                                                track_to_open_gui = Some(tid);
+                                            }
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(3.0);
+
+                                // Row 2: Instrument badge + Vol & Pan controls with room to breathe
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&inst_badge)
+                                            .size(10.5)
+                                            .color(Color32::from_gray(145)),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        dirty |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut track.pan)
+                                                    .speed(0.02)
+                                                    .range(-1.0..=1.0)
+                                                    .fixed_decimals(2),
+                                            )
+                                            .changed();
+                                        ui.label(egui::RichText::new("Pan").small().color(Color32::from_gray(155)));
+                                        ui.spacing_mut().slider_width = 78.0;
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(&mut track.volume, 0.0..=1.3)
+                                                    .show_value(false),
+                                            )
+                                            .changed();
+                                        ui.label(egui::RichText::new("Vol").small().color(Color32::from_gray(155)));
+                                    });
+                                });
+                            });
+
+                        // Allow clicking anywhere on the card background to select the track cleanly
+                        let card_click = ui.interact(
+                            frame_resp.response.rect,
+                            ui.id().with(("track_card_bg", tid)),
+                            egui::Sense::click(),
+                        );
+                        if card_click.clicked() {
+                            track_to_select = Some(idx);
+                        }
+                        card_click.context_menu(|ui| {
+                            if ui.button("Rename Track...  (F2)").clicked() {
+                                start_rename = Some((tid, track.name.clone()));
+                                ui.close_menu();
+                            }
+                            if is_vst && editor_ready && ui.button("Open Native Plugin GUI").clicked() {
+                                track_to_open_gui = Some(tid);
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.add_space(5.0);
+                    }
+                });
+
+                if finish_rename || cancel_rename {
+                    self.renaming_track_id = None;
+                }
+                if let Some((tid, cur_name)) = start_rename {
+                    self.renaming_track_id = Some(tid);
+                    self.rename_buf = cur_name;
+                }
+                if let Some(idx) = track_to_select {
+                    self.select_track(idx);
+                }
+                if let Some(tid) = track_to_open_gui {
+                    self.open_vst_editor(tid);
+                }
+                if let Some(idx) = track_to_delete
+                    && self.project.tracks.len() > 1
+                {
+                    let removed_id = self.project.tracks[idx].id;
+                    self.open_vst_editors.remove(&removed_id);
+                    self.vst_editor_handles.remove(&removed_id);
+                    self.project.tracks.remove(idx);
+                    self.ensure_valid_selection();
+                    dirty = true;
+                }
+                if dirty {
+                    self.sync_project();
+                }
+            });
+
+        // --- RIGHT INSTRUMENT RACK PANEL (Harmor-style PrismSynth / Sampler / VST) ---
+        egui::SidePanel::right("instrument_panel")
+            .resizable(true)
+            .default_width(305.0)
+            .width_range(260.0..=380.0)
+            .show(ctx, |ui| {
+                self.ensure_valid_selection();
+                if let Some(track) = self.project.tracks.get_mut(self.active_track_idx) {
+                    let track_id = track.id;
+                    let name = track.name.clone();
+                    let t_sec = self.start_instant.elapsed().as_secs_f32();
+                    let global_mode = self.project.global_vst_mode;
+                    let vst_editor_ready = self
+                        .vst_editor_handles
+                        .get(&track_id)
+                        .is_some_and(|h| h.is_alive() && h.is_supported());
+                    let vst_editor_open = self.open_vst_editors.contains_key(&track_id);
+                    let actions = show_instrument_panel(
+                        ui,
+                        &name,
+                        &mut track.instrument,
+                        t_sec,
+                        global_mode,
+                        &self.scanned_vst3s,
+                        vst_editor_ready,
+                        vst_editor_open,
+                    );
+
+                    let mut dirty = false;
+                    let mut reload_vst: Option<VstPluginParams> = None;
+                    let mut capture_vst: Option<VstPluginParams> = None;
+                    let mut want_open_editor = false;
+                    let mut want_sync_state = false;
+
+                    for act in actions {
+                        match act {
+                            SynthUiAction::ParamsChanged => dirty = true,
+                            SynthUiAction::LoadSampleFile(path) => match load_sample_file(&path) {
+                                Ok(loaded) => {
+                                    if let InstrumentKind::Sampler(sp) = &mut track.instrument {
+                                        sp.sample_path = Some(loaded.path.clone());
+                                    }
+                                    self.engine.send(AudioCommand::SetLoadedSample {
+                                        track_id,
+                                        sample: Some(loaded),
+                                    });
+                                    self.status_text = format!("Loaded sample: {}", path.display());
+                                    dirty = true;
+                                }
+                                Err(e) => {
+                                    self.status_text = format!("Sample load error: {e}");
+                                }
+                            },
+                            SynthUiAction::ClearSampleFile => {
+                                if let InstrumentKind::Sampler(sp) = &mut track.instrument {
+                                    sp.sample_path = None;
+                                }
+                                self.engine.send(AudioCommand::SetLoadedSample {
+                                    track_id,
+                                    sample: None,
+                                });
+                                dirty = true;
+                            }
+                            SynthUiAction::ReloadVstBackend => {
+                                if let InstrumentKind::VstPlugin(vp) = &track.instrument {
+                                    reload_vst = Some(vp.clone());
+                                }
+                            }
+                            SynthUiAction::OpenVstEditor => {
+                                want_open_editor = true;
+                            }
+                            SynthUiAction::SyncVstState => {
+                                want_sync_state = true;
+                            }
+                            SynthUiAction::CaptureVstToKit => {
+                                if let InstrumentKind::VstPlugin(vp) = &track.instrument {
+                                    capture_vst = Some(vp.clone());
+                                }
+                            }
+                            SynthUiAction::StatusMessage(msg) => {
+                                self.status_text = msg;
+                            }
+                        }
+                    }
+                    if want_sync_state {
+                        if self.sync_vst_state(track_id) {
+                            dirty = true;
+                            self.status_text = "Synced native plugin state into project.".into();
+                        } else {
+                            self.status_text = "Could not snapshot state from plugin.".into();
+                        }
+                    }
+                    if dirty {
+                        self.sync_project();
+                    }
+                    if want_open_editor {
+                        self.open_vst_editor(track_id);
+                    }
+                    if let Some(vp) = reload_vst {
+                        self.reload_vst_track_async(track_id, vp);
+                    }
+                    if let Some(vp) = capture_vst {
+                        self.capture_vst_to_kit_async(track_id, vp);
+                    }
+                }
+            });
+
+        // --- CENTER: PLAYLIST + FL-STYLE PIANO ROLL ---
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.ensure_valid_selection();
+            let mut dirty = false;
+
+            if self.show_playlist {
+                let pl_h = (ui.available_height() * 0.28).clamp(125.0, 240.0);
+                ui.allocate_ui(Vec2::new(ui.available_width(), pl_h), |ui| {
+                    let pl_events = self.playlist.show(
+                        ui,
+                        &mut self.project,
+                        self.active_track_idx,
+                        playhead_beat,
+                        playing,
+                        self.follow_playhead,
+                    );
+                    for ev in pl_events {
+                        match ev {
+                            PlaylistEvent::SelectTrackAndPattern {
+                                track_idx,
+                                pattern_id,
+                            } => {
+                                self.active_track_idx = track_idx;
+                                self.active_pattern_id = pattern_id;
+                            }
+                            PlaylistEvent::SeekBeat(b) => {
+                                self.engine.send(AudioCommand::SeekBeat(b));
+                            }
+                            PlaylistEvent::ProjectModified => dirty = true,
+                        }
+                    }
+                });
+                ui.separator();
+            }
+
+            let active_track_id = self
+                .project
+                .tracks
+                .get(self.active_track_idx)
+                .map(|t| t.id)
+                .unwrap_or(0);
+
+            let pr_events = self.piano_roll.show(
+                ui,
+                &mut self.project,
+                self.active_track_idx,
+                self.active_pattern_id,
+                playhead_beat,
+                playing,
+                self.follow_playhead,
+            );
+            for ev in pr_events {
+                match ev {
+                    PianoRollEvent::PreviewOn { pitch, velocity } => {
+                        self.engine.send(AudioCommand::PreviewNoteOn {
+                            track_id: active_track_id,
+                            pitch,
+                            velocity,
+                        });
+                    }
+                    PianoRollEvent::PreviewOff { pitch } => {
+                        self.engine.send(AudioCommand::PreviewNoteOff {
+                            track_id: active_track_id,
+                            pitch,
+                        });
+                    }
+                    PianoRollEvent::SeekBeat(b) => {
+                        self.engine.send(AudioCommand::SeekBeat(b));
+                    }
+                    PianoRollEvent::ProjectModified => dirty = true,
+                }
+            }
+
+            if dirty {
+                self.sync_project();
+            }
+        });
+    }
+}

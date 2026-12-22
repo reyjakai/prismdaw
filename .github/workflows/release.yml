@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --workspace --exclude prism-vst3
+      - name: Build Windows release binaries
+        run: cargo build --release --workspace --bins
+      - name: Package Windows archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/prismdaw-windows-x86_64 | Out-Null
+          Copy-Item target/release/prismdaw.exe dist/prismdaw-windows-x86_64/
+          Copy-Item target/release/prism-vst-bridge.exe dist/prismdaw-windows-x86_64/
+          Copy-Item README.md, LICENSE dist/prismdaw-windows-x86_64/
+          Compress-Archive -Path dist/prismdaw-windows-x86_64/* -DestinationPath prismdaw-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismdaw-windows-x86_64
+          path: prismdaw-windows-x86_64.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux & MinGW cross-compile dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config gcc-mingw-w64-x86-64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests
+        run: cargo test --workspace --exclude prism-vst3
+      - name: Build Linux PrismDAW & Windows Proton bridge
+        run: |
+          cargo build --release --bin prismdaw
+          cargo build --release --target x86_64-pc-windows-gnu -p prism-vst3 --bin prism-vst-bridge
+      - name: Package Linux archive
+        run: |
+          mkdir -p dist/prismdaw-linux-x86_64
+          cp target/release/prismdaw dist/prismdaw-linux-x86_64/
+          cp target/x86_64-pc-windows-gnu/release/prism-vst-bridge.exe dist/prismdaw-linux-x86_64/
+          cp README.md LICENSE dist/prismdaw-linux-x86_64/
+          tar -C dist -czf prismdaw-linux-x86_64.tar.gz prismdaw-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismdaw-linux-x86_64
+          path: prismdaw-linux-x86_64.tar.gz
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/prismdaw-windows-x86_64.zip
+            artifacts/prismdaw-linux-x86_64.tar.gz

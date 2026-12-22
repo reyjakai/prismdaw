@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/prism-core",
+    "crates/prism-vst3",
+    "crates/prism-dsp",
+    "crates/prism-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/reyjakai/prismdaw"
+description = "Lightweight cross-platform Rust DAW with FL-style piano roll, native VST3/VST2 hosting & GUI windows, Linux Proton bridge, and Harmor-inspired additive synth"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+midly = "0.5"
+hound = "3.5"
+rustfft = "6.2"
+cpal = "0.15"
+rtrb = "0.3"
+egui = { version = "0.31.1", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.31.1", default-features = false, features = ["clipboard", "links"] }
+winit = "0.30"
+softbuffer = "0.4"
+rfd = "0.15"
+vorbis_rs = "0.5"
+mp3lame-encoder = "0.2"
+lewton = "0.10"
+vst3 = "0.3"
+libloading = "0.8"
