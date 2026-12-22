@@ -3,6 +3,7 @@ mod mixer;
 mod piano_roll;
 mod playlist;
 mod sw_renderer;
+mod synth_popup;
 mod synth_ui;
 
 use egui::Color32;
@@ -254,6 +255,23 @@ mod tests {
         let unique_colors: std::collections::HashSet<u32> = fb.iter().copied().take(500_000).collect();
         assert!(unique_colors.len() > 20, "Rendered UI should contain rich colors");
         eprintln!("CPU software render frame time (1440x880): {last_ms:.2} ms");
+
+        // Also smoke-render the floating Harmor-inspired PrismSynth knob/lever popup!
+        app.open_active_synth_popup();
+        for step in 0..3 {
+            let raw = egui::RawInput {
+                time: Some(1.0 + step as f64 * 0.25),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w as f32, h as f32),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |c| app.ui(c));
+            renderer.update_textures(&out.textures_delta);
+            let prims = ctx.tessellate(out.shapes, 1.0);
+            renderer.render(&mut fb, w, h, 1.0, Color32::from_rgb(24, 26, 30), &prims);
+        }
 
         // Dump PPM for visual inspection
         let ppm_path = std::env::temp_dir().join("prismdaw_sw_frame.ppm");

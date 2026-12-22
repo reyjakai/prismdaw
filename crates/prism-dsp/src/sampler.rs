@@ -225,6 +225,7 @@ struct SamplerVoice {
     releasing: bool,
     env: f32,
     noise_state: u32,
+    noise_prev: f32,
     drum_phase: f32,
 }
 
@@ -240,6 +241,7 @@ impl SamplerVoice {
             releasing: false,
             env: 1.0,
             noise_state: 0xDEAD_BEEF,
+            noise_prev: 0.0,
             drum_phase: 0.0,
         }
     }
@@ -251,6 +253,15 @@ impl SamplerVoice {
             .wrapping_mul(1664525)
             .wrapping_add(1013904223);
         ((self.noise_state >> 8) as f32 / 8_388_608.0) - 1.0
+    }
+
+    /// 1-pole high-passed crisp noise (removes muddy low-end rumble from hats/snares/claps).
+    #[inline(always)]
+    fn next_crisp_noise(&mut self) -> f32 {
+        let n = self.next_noise();
+        let hp = (n - self.noise_prev) * 0.65;
+        self.noise_prev = n;
+        hp
     }
 }
 
@@ -402,20 +413,44 @@ impl SamplerInstrument {
                     sum_l += l * g;
                     sum_r += r * g;
                 } else {
-                    // Punchy built-in drum synthesis fallback (works out-of-the-box on Linux too!)
+                    // Punchy built-in drum synthesis voices (works out-of-the-box on Windows & Linux!)
                     let t = v.age;
                     v.age += inv_sr;
                     let s = match params.builtin_drum {
                         BuiltinDrum::Kick => {
-                            if t > 0.38 {
+                            if t > 0.36 {
                                 v.active = false;
                                 0.0
                             } else {
-                                let freq = 48.0 + 135.0 * (-t * 36.0).exp();
+                                let freq = 50.0 + 160.0 * (-t * 42.0).exp();
                                 v.drum_phase = (v.drum_phase + freq * inv_sr) % 1.0;
-                                let click = (-t * 220.0).exp() * 0.35;
-                                let body = (v.drum_phase * TAU).sin() * (-t * 8.5).exp();
-                                ((body + click) * 1.4).tanh() * 0.95
+                                let click = (t * 2800.0 * TAU).sin() * (-t * 260.0).exp() * 0.32;
+                                let body = (v.drum_phase * TAU).sin() * (-t * 9.5).exp();
+                                ((body + click) * 1.45).tanh() * 0.96
+                            }
+                        }
+                        BuiltinDrum::Kick808 => {
+                            if t > 0.72 {
+                                v.active = false;
+                                0.0
+                            } else {
+                                let freq = 40.0 + 95.0 * (-t * 28.0).exp();
+                                v.drum_phase = (v.drum_phase + freq * inv_sr) % 1.0;
+                                let click = (-t * 320.0).exp() * 0.22;
+                                let body = (v.drum_phase * TAU).sin() * (-t * 3.8).exp();
+                                ((body + click) * 1.55).tanh() * 0.96
+                            }
+                        }
+                        BuiltinDrum::KickAcoustic => {
+                            if t > 0.28 {
+                                v.active = false;
+                                0.0
+                            } else {
+                                let freq = 62.0 + 115.0 * (-t * 48.0).exp();
+                                v.drum_phase = (v.drum_phase + freq * inv_sr) % 1.0;
+                                let beater = v.next_noise() * (-t * 160.0).exp() * 0.28;
+                                let body = (v.drum_phase * TAU).sin() * (-t * 13.5).exp();
+                                ((body + beater) * 1.30).tanh() * 0.92
                             }
                         }
                         BuiltinDrum::Snare => {
@@ -423,37 +458,62 @@ impl SamplerInstrument {
                                 v.active = false;
                                 0.0
                             } else {
-                                let freq = 180.0 + 60.0 * (-t * 40.0).exp();
+                                let freq = 185.0 + 75.0 * (-t * 46.0).exp();
                                 v.drum_phase = (v.drum_phase + freq * inv_sr) % 1.0;
-                                let tone = (v.drum_phase * TAU).sin() * (-t * 22.0).exp() * 0.55;
-                                let noise = v.next_noise() * (-t * 16.0).exp() * 0.65;
-                                (tone + noise).clamp(-1.0, 1.0) * 0.85
+                                let tone = (v.drum_phase * TAU).sin() * (-t * 24.0).exp() * 0.56;
+                                let wires = v.next_crisp_noise() * (-t * 16.0).exp() * 0.85;
+                                ((tone + wires) * 1.15).tanh() * 0.88
+                            }
+                        }
+                        BuiltinDrum::TightSnare => {
+                            if t > 0.16 {
+                                v.active = false;
+                                0.0
+                            } else {
+                                let freq = 215.0 + 90.0 * (-t * 60.0).exp();
+                                v.drum_phase = (v.drum_phase + freq * inv_sr) % 1.0;
+                                let tone = (v.drum_phase * TAU).sin() * (-t * 34.0).exp() * 0.52;
+                                let snap = v.next_crisp_noise() * (-t * 26.0).exp() * 0.92;
+                                ((tone + snap) * 1.2).tanh() * 0.86
                             }
                         }
                         BuiltinDrum::ClapSnare => {
-                            if t > 0.28 {
+                            if t > 0.26 {
                                 v.active = false;
                                 0.0
                             } else {
-                                let burst = if t < 0.032 {
-                                    ((t * 320.0).sin().abs()).max(0.2)
+                                let burst = if t < 0.036 {
+                                    (((t * 280.0).sin().abs()).powf(0.6)).max(0.15)
                                 } else {
-                                    1.0
+                                    0.85
                                 };
-                                let noise = v.next_noise() * burst * (-t * 14.0).exp() * 0.72;
-                                let body = (t * 205.0 * TAU).sin() * (-t * 26.0).exp() * 0.42;
-                                (noise + body).clamp(-1.0, 1.0) * 0.85
+                                let noise = v.next_crisp_noise() * burst * (-t * 15.0).exp() * 0.95;
+                                let body = (t * 210.0 * TAU).sin() * (-t * 32.0).exp() * 0.28;
+                                ((noise + body) * 1.15).tanh() * 0.84
                             }
                         }
                         BuiltinDrum::ClosedHat => {
-                            if t > 0.075 {
+                            if t > 0.068 {
                                 v.active = false;
                                 0.0
                             } else {
-                                let n = v.next_noise();
-                                let metallic = (t * 6200.0 * TAU).sin() * 0.25
-                                    + (t * 8900.0 * TAU).sin() * 0.20;
-                                (n * 0.65 + metallic) * (-t * 58.0).exp() * 0.65
+                                let n = v.next_crisp_noise();
+                                let metallic = (t * 6800.0 * TAU).sin() * 0.18
+                                    + (t * 9450.0 * TAU).sin() * 0.16
+                                    + (t * 11200.0 * TAU).sin() * 0.12;
+                                (n * 0.78 + metallic) * (-t * 64.0).exp() * 0.62
+                            }
+                        }
+                        BuiltinDrum::OpenHat => {
+                            if t > 0.34 {
+                                v.active = false;
+                                0.0
+                            } else {
+                                let n = v.next_crisp_noise();
+                                let metallic = (t * 6800.0 * TAU).sin() * 0.18
+                                    + (t * 9450.0 * TAU).sin() * 0.16
+                                    + (t * 11200.0 * TAU).sin() * 0.12;
+                                (n * 0.75 + metallic) * (-t * 10.5).exp() * 0.58
                             }
                         }
                     };

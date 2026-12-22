@@ -135,86 +135,69 @@ impl PrismSynthParams {
         ]
     }
 
-    /// Razor-sharp wide-unison Harmor-inspired cyberpunk supersaw lead (modeled on DP3Softworks' Cyberspace lead).
+    /// Warm, fat Harmor-inspired blurred-unison square/saw lead (matched to the classic Harmor
+    /// LustForLucreSynthLead patch: 75% square/saw mix, order-4 blurred unison, ~2.8 kHz lowpass).
     pub fn preset_cyber_lead() -> Self {
         Self {
             preset_name: "Cyber Lead".into(),
-            timbre_morph: 0.08,
-            even_odd: 0.05,
-            harmonic_slope: 0.64,
-            resynth_profile: Some(vec![
-                0.78, 0.88, 0.78, 0.72, 0.82, 0.64, 0.56, 0.52,
-                0.58, 0.52, 0.46, 0.42, 0.44, 0.42, 0.38, 0.36,
-                0.34, 0.32, 0.30, 0.28, 0.26, 0.25, 0.24, 0.22,
-                0.20, 0.18, 0.16, 0.15, 0.14, 0.15, 0.16, 0.15,
-                0.14, 0.13, 0.12, 0.12, 0.13, 0.14, 0.15, 0.16,
-                0.17, 0.18, 0.18, 0.17, 0.16, 0.15, 0.14, 0.13,
-                0.12, 0.12, 0.11, 0.11, 0.10, 0.10, 0.09, 0.09,
-                0.08, 0.08, 0.07, 0.07, 0.06, 0.06, 0.05, 0.05,
-            ]),
-            resynth_mix: 0.65,
-            resynth_source: Some("Cyber Lead Harmonics".into()),
-            prism: 0.02,
-            harmonizer: 0.26,
-            pluck: 0.10,
-            filter_cutoff: 11000.0,
+            timbre_morph: 0.72,
+            even_odd: -0.26,
+            harmonic_slope: 1.12,
+            resynth_profile: None,
+            resynth_mix: 0.0,
+            resynth_source: None,
+            prism: 0.0,
+            harmonizer: 0.0,
+            pluck: 0.0,
+            filter_cutoff: 3450.0,
             filter_resonance: 0.24,
-            filter_env_amt: 0.8,
-            filter_decay: 0.16,
-            phaser_mix: 0.22,
-            phaser_rate: 0.35,
-            phaser_width: 2.2,
-            unison_voices: 7,
-            unison_detune: 19.0,
-            unison_pan: 0.92,
-            attack: 0.002,
-            decay: 0.10,
-            sustain: 0.92,
-            release: 0.045,
-            drive: 0.30,
-            chorus_mix: 0.10,
+            filter_env_amt: 0.90,
+            filter_decay: 0.22,
+            phaser_mix: 0.28,
+            phaser_rate: 0.30,
+            phaser_width: 2.0,
+            unison_voices: 4,
+            unison_detune: 15.5,
+            unison_pan: 0.80,
+            attack: 0.005,
+            decay: 0.16,
+            sustain: 0.90,
+            release: 0.075,
+            drive: 0.10,
+            chorus_mix: 0.12,
             reverb_mix: 0.06,
         }
     }
 
-    /// Fat wide-unison Harmor-inspired synth bass with gritty upper harmonics & phaser motion.
+    /// Deep, punchy wide-unison synth bass with warm sub anchor and controlled resonant bite.
     pub fn preset_cyber_bass() -> Self {
         Self {
             preset_name: "Cyber Bass".into(),
-            timbre_morph: 0.12,
-            even_odd: -0.05,
-            harmonic_slope: 0.78,
-            resynth_profile: Some(vec![
-                0.95, 1.00, 0.88, 0.38, 0.28, 0.44, 0.28, 0.38,
-                0.36, 0.28, 0.24, 0.26, 0.28, 0.24, 0.24, 0.24,
-                0.24, 0.21, 0.22, 0.20, 0.19, 0.19, 0.18, 0.18,
-                0.16, 0.16, 0.16, 0.15, 0.15, 0.15, 0.14, 0.14,
-                0.13, 0.13, 0.13, 0.12, 0.12, 0.12, 0.11, 0.11,
-                0.11, 0.10, 0.10, 0.10, 0.09, 0.09, 0.09, 0.09,
-                0.08, 0.08, 0.08, 0.08, 0.07, 0.07, 0.07, 0.07,
-                0.06, 0.06, 0.06, 0.06, 0.05, 0.05, 0.05, 0.05,
-            ]),
-            resynth_mix: 0.70,
-            resynth_source: Some("Cyber Bass Harmonics".into()),
+            timbre_morph: 0.22,
+            even_odd: -0.18,
+            harmonic_slope: 1.02,
+            resynth_profile: None,
+            resynth_mix: 0.0,
+            resynth_source: None,
             prism: 0.0,
-            harmonizer: 0.12,
-            pluck: 0.16,
-            filter_cutoff: 2200.0,
-            filter_resonance: 0.34,
-            filter_env_amt: 1.8,
+            harmonizer: 0.04,
+            pluck: 0.14,
+            filter_cutoff: 1350.0,
+            filter_resonance: 0.30,
+            filter_env_amt: 1.6,
             filter_decay: 0.16,
-            phaser_mix: 0.32,
-            phaser_rate: 0.28,
-            phaser_width: 2.5,
-            unison_voices: 5,
-            unison_detune: 16.0,
-            unison_pan: 0.70,
-            attack: 0.002,
-            decay: 0.12,
-            sustain: 0.88,
-            release: 0.04,
-            drive: 0.38,
-            chorus_mix: 0.06,
+            phaser_mix: 0.18,
+            phaser_rate: 0.24,
+            phaser_width: 2.2,
+            unison_voices: 4,
+            unison_detune: 13.0,
+            unison_pan: 0.55,
+            attack: 0.003,
+            decay: 0.14,
+            sustain: 0.86,
+            release: 0.065,
+            drive: 0.22,
+            chorus_mix: 0.05,
             reverb_mix: 0.0,
         }
     }
@@ -418,13 +401,45 @@ impl PrismSynthParams {
     }
 }
 
-/// Built-in Drum Synth fallback (so drum tracks always play punchy drums even before loading WAVs).
+/// Built-in Drum Synth voices (punchy out-of-the-box drums; load any WAV/OGG/Lyria one-shot to override).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum BuiltinDrum {
     Kick,
+    Kick808,
+    KickAcoustic,
     Snare,
+    TightSnare,
     ClapSnare,
     ClosedHat,
+    OpenHat,
+}
+
+impl BuiltinDrum {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Kick,
+            Self::Kick808,
+            Self::KickAcoustic,
+            Self::Snare,
+            Self::TightSnare,
+            Self::ClapSnare,
+            Self::ClosedHat,
+            Self::OpenHat,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Kick => "Dance Kick",
+            Self::Kick808 => "808 Sub Kick",
+            Self::KickAcoustic => "Acoustic Kick",
+            Self::Snare => "Punch Snare",
+            Self::TightSnare => "Tight Electro Snare",
+            Self::ClapSnare => "909 Clap",
+            Self::ClosedHat => "Closed Hat",
+            Self::OpenHat => "Open Hat",
+        }
+    }
 }
 
 /// FL Studio-style Sampler / One-Shot Drum channel.

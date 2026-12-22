@@ -13,6 +13,7 @@ pub enum SynthUiAction {
     ClearSampleFile,
     ReloadVstBackend,
     OpenVstEditor,
+    OpenPrismSynthPopup,
     SyncVstState,
     CaptureVstToKit,
     StatusMessage(String),
@@ -240,8 +241,18 @@ fn show_prism_synth_ui(
 ) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("PRISM SYNTH").strong().color(Color32::from_rgb(255, 148, 70)));
-        ui.label(egui::RichText::new("(Harmor-style Additive)").small().color(Color32::from_gray(145)));
+        ui.label(egui::RichText::new("(64-Partial Additive)").small().color(Color32::from_gray(145)));
     });
+    if ui
+        .add(
+            egui::Button::new(egui::RichText::new("Open Synth Popup (Knobs & Levers)").strong())
+                .fill(Color32::from_rgb(84, 46, 58)),
+        )
+        .on_hover_text("Open floating Harmor-style rotary knob & lever GUI with bottom keyboard")
+        .clicked()
+    {
+        actions.push(SynthUiAction::OpenPrismSynthPopup);
+    }
 
     // Preset selector
     let presets = PrismSynthParams::presets();
@@ -412,17 +423,13 @@ fn show_sampler_ui(
         .as_deref()
         .and_then(|s| std::path::Path::new(s).file_name())
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| format!("Built-in Synth ({:?})", p.builtin_drum));
+        .unwrap_or_else(|| format!("Built-in Synth ({})", p.builtin_drum.label()));
 
     ui.label(format!("Active: {loaded_label}"));
 
     ui.horizontal(|ui| {
         if ui.button("Load WAV / OGG...").clicked() {
-            let mut dlg = rfd::FileDialog::new().add_filter("Audio Samples", &["wav", "ogg"]);
-            let fl_drums = PathBuf::from(r"C:\Program Files\Image-Line\FL Studio 2026\Data\Patches\Packs\Drums");
-            if fl_drums.exists() {
-                dlg = dlg.set_directory(fl_drums);
-            }
+            let dlg = rfd::FileDialog::new().add_filter("Audio Samples", &["wav", "ogg"]);
             if let Some(path) = dlg.pick_file() {
                 actions.push(SynthUiAction::LoadSampleFile(path));
             }
@@ -439,15 +446,10 @@ fn show_sampler_ui(
         ui.horizontal(|ui| {
             ui.label("Synth Drum:");
             egui::ComboBox::from_id_salt("builtin_drum_kind")
-                .selected_text(format!("{:?}", p.builtin_drum))
+                .selected_text(p.builtin_drum.label())
                 .show_ui(ui, |ui| {
-                    for d in [
-                        BuiltinDrum::Kick,
-                        BuiltinDrum::Snare,
-                        BuiltinDrum::ClapSnare,
-                        BuiltinDrum::ClosedHat,
-                    ] {
-                        if ui.selectable_value(&mut p.builtin_drum, d, format!("{d:?}")).changed() {
+                    for &d in BuiltinDrum::all() {
+                        if ui.selectable_value(&mut p.builtin_drum, d, d.label()).changed() {
                             changed = true;
                         }
                     }

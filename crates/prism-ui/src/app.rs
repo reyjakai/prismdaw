@@ -1,6 +1,7 @@
 use crate::mixer::{MixerEvent, show_mixer_panel};
 use crate::piano_roll::{PianoRollEvent, PianoRollState};
 use crate::playlist::{PlaylistEvent, PlaylistState};
+use crate::synth_popup::{SynthPopupEvent, show_prism_synth_popup};
 use crate::synth_ui::{SynthUiAction, show_instrument_panel};
 use egui::{self, Color32, Rect, Vec2};
 use prism_core::{
@@ -190,6 +191,8 @@ pub struct PrismApp {
     open_vst_editors: HashMap<u64, NativeVstEditorWindow>,
     renaming_track_id: Option<u64>,
     rename_buf: String,
+    synth_popup_track_id: Option<u64>,
+    synth_popup_preview_key: Option<u8>,
     pub exit_requested: bool,
 }
 
@@ -251,6 +254,8 @@ impl PrismApp {
             open_vst_editors: HashMap::new(),
             renaming_track_id: None,
             rename_buf: String::new(),
+            synth_popup_track_id: None,
+            synth_popup_preview_key: None,
             exit_requested: false,
         };
 
@@ -864,6 +869,15 @@ impl PrismApp {
 }
 
 impl PrismApp {
+    #[cfg(test)]
+    pub fn open_active_synth_popup(&mut self) {
+        if let Some(t) = self.project.tracks.get(self.active_track_idx)
+            && matches!(t.instrument, InstrumentKind::PrismSynth(_))
+        {
+            self.synth_popup_track_id = Some(t.id);
+        }
+    }
+
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.poll_bg_results();
         self.poll_open_vst_editors();
@@ -1239,6 +1253,7 @@ impl PrismApp {
                 let mut track_to_select: Option<usize> = None;
                 let mut track_to_delete: Option<usize> = None;
                 let mut track_to_open_gui: Option<u64> = None;
+                let mut track_to_open_synth_popup: Option<u64> = None;
                 let mut start_rename: Option<(u64, String)> = None;
                 let mut finish_rename = false;
                 let mut cancel_rename = false;
@@ -1258,6 +1273,9 @@ impl PrismApp {
                         };
                         let border_col = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
                         let is_vst = matches!(track.instrument, InstrumentKind::VstPlugin(_));
+                        let is_synth = matches!(track.instrument, InstrumentKind::PrismSynth(_));
+                        let has_gui_btn = is_vst || is_synth;
+                        let synth_popup_open = self.synth_popup_track_id == Some(tid);
                         let editor_ready = self
                             .vst_editor_handles
                             .get(&tid)
@@ -1302,7 +1320,7 @@ impl PrismApp {
                                             cancel_rename = true;
                                         }
                                     } else {
-                                        let name_w = (inner_w - if is_vst { 126.0 } else { 92.0 }).max(80.0);
+                                        let name_w = (inner_w - if has_gui_btn { 126.0 } else { 92.0 }).max(80.0);
                                         let name_resp = ui
                                             .allocate_ui_with_layout(
                                                 Vec2::new(name_w, 18.0),
@@ -1380,6 +1398,23 @@ impl PrismApp {
                                                 track_to_select = Some(idx);
                                                 track_to_open_gui = Some(tid);
                                             }
+                                        } else if is_synth {
+                                            let gui_btn = egui::Button::new(
+                                                egui::RichText::new("GUI").small().strong(),
+                                            )
+                                            .fill(if synth_popup_open {
+                                                Color32::from_rgb(138, 66, 86)
+                                            } else {
+                                                Color32::from_rgb(84, 46, 58)
+                                            });
+                                            if ui
+                                                .add(gui_btn)
+                                                .on_hover_text("Open floating PrismSynth knob & lever GUI")
+                                                .clicked()
+                                            {
+                                                track_to_select = Some(idx);
+                                                track_to_open_synth_popup = Some(tid);
+                                            }
                                         }
                                     });
                                 });
@@ -1451,6 +1486,13 @@ impl PrismApp {
                 }
                 if let Some(tid) = track_to_open_gui {
                     self.open_vst_editor(tid);
+                }
+                if let Some(tid) = track_to_open_synth_popup {
+                    if self.synth_popup_track_id == Some(tid) {
+                        self.synth_popup_track_id = None;
+                    } else {
+                        self.synth_popup_track_id = Some(tid);
+                    }
                 }
                 if let Some(idx) = track_to_delete
                     && self.project.tracks.len() > 1
@@ -1537,6 +1579,9 @@ impl PrismApp {
                             }
                             SynthUiAction::OpenVstEditor => {
                                 want_open_editor = true;
+                            }
+                            SynthUiAction::OpenPrismSynthPopup => {
+                                self.synth_popup_track_id = Some(track_id);
                             }
                             SynthUiAction::SyncVstState => {
                                 want_sync_state = true;
@@ -1651,5 +1696,63 @@ impl PrismApp {
                 self.sync_project();
             }
         });
+
+        // --- FLOATING HARMOR-INSPIRED PRISMSYNTH KNOB & LEVER POPUP ---
+        if let Some(popup_tid) = self.synth_popup_track_id {
+            let t_sec = self.start_instant.elapsed().as_secs_f32();
+            let mut still_open = true;
+            let mut popup_dirty = false;
+            if let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == popup_tid)
+                && let InstrumentKind::PrismSynth(params) = &mut track.instrument
+            {
+                let tname = track.name.clone();
+                let evs = show_prism_synth_popup(
+                    ctx,
+                    &mut still_open,
+                    &tname,
+                    params,
+                    t_sec,
+                    &mut self.synth_popup_preview_key,
+                );
+                for ev in evs {
+                    match ev {
+                        SynthPopupEvent::Action(SynthUiAction::ParamsChanged) => {
+                            popup_dirty = true;
+                        }
+                        SynthPopupEvent::Action(SynthUiAction::StatusMessage(msg)) => {
+                            self.status_text = msg;
+                        }
+                        SynthPopupEvent::Action(_) => {}
+                        SynthPopupEvent::PreviewOn { pitch, velocity } => {
+                            self.engine.send(AudioCommand::PreviewNoteOn {
+                                track_id: popup_tid,
+                                pitch,
+                                velocity,
+                            });
+                        }
+                        SynthPopupEvent::PreviewOff { pitch } => {
+                            self.engine.send(AudioCommand::PreviewNoteOff {
+                                track_id: popup_tid,
+                                pitch,
+                            });
+                        }
+                    }
+                }
+            } else {
+                still_open = false;
+            }
+            if !still_open {
+                if let Some(k) = self.synth_popup_preview_key.take() {
+                    self.engine.send(AudioCommand::PreviewNoteOff {
+                        track_id: popup_tid,
+                        pitch: k,
+                    });
+                }
+                self.synth_popup_track_id = None;
+            }
+            if popup_dirty {
+                self.sync_project();
+            }
+        }
     }
 }
