@@ -53,8 +53,15 @@ fn main() -> anyhow::Result<()> {
     let out_dir = Path::new("benchmarks");
     std::fs::create_dir_all(out_dir)?;
 
-    println!("=== 1. Importing {} ===", flp_path.display());
-    let mut proj = flp::import_flp_file(flp_path)?;
+    println!("=== 1. Loading {} ===", flp_path.display());
+    let mut proj = if flp_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        serde_json::from_str(&std::fs::read_to_string(flp_path)?)?
+    } else {
+        flp::import_flp_file(flp_path)?
+    };
     proj.global_vst_mode = mode_override;
     if let Some(mb) = max_beats {
         for t in &mut proj.tracks {

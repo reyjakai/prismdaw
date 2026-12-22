@@ -201,7 +201,7 @@ impl PrismApp {
         visuals.window_fill = Color32::from_rgb(32, 35, 42);
         ctx.set_visuals(visuals);
 
-        let project = Project::demo_project();
+        let project = Project::demo_cyberspace();
         let active_pattern_id = project
             .tracks
             .first()
@@ -964,18 +964,38 @@ impl PrismApp {
                         }
                     });
                     ui.separator();
-                    if ui.button("Load Demo Project").clicked() {
-                        self.open_vst_editors.clear();
-                        self.vst_editor_handles.clear();
-                        self.engine.send(AudioCommand::StopAndRewind);
-                        self.project = Project::demo_project();
-                        self.active_track_idx = 0;
-                        self.current_project_path = None;
-                        self.ensure_valid_selection();
-                        self.sync_project();
-                        self.status_text = format!("Loaded demo '{}' ({:.0} BPM)!", self.project.name, self.project.bpm);
-                        ui.close_menu();
-                    }
+                    ui.menu_button("Example Songs", |ui| {
+                        if ui.button("Cyberspace — DP3Softworks (140 BPM)").clicked() {
+                            self.open_vst_editors.clear();
+                            self.vst_editor_handles.clear();
+                            self.engine.send(AudioCommand::StopAndRewind);
+                            self.project = Project::demo_cyberspace();
+                            self.active_track_idx = 0;
+                            self.current_project_path = None;
+                            self.ensure_valid_selection();
+                            self.sync_project();
+                            self.status_text = format!(
+                                "Loaded '{}' ({:.0} BPM) — Press Space to play!",
+                                self.project.name, self.project.bpm
+                            );
+                            ui.close_menu();
+                        }
+                        if ui.button("Prism Demo (124 BPM)").clicked() {
+                            self.open_vst_editors.clear();
+                            self.vst_editor_handles.clear();
+                            self.engine.send(AudioCommand::StopAndRewind);
+                            self.project = Project::demo_project();
+                            self.active_track_idx = 0;
+                            self.current_project_path = None;
+                            self.ensure_valid_selection();
+                            self.sync_project();
+                            self.status_text = format!(
+                                "Loaded '{}' ({:.0} BPM) — Press Space to play!",
+                                self.project.name, self.project.bpm
+                            );
+                            ui.close_menu();
+                        }
+                    });
                     ui.separator();
                     if ui.button("Exit").clicked() {
                         self.open_vst_editors.clear();

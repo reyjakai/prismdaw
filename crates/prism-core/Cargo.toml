@@ -8,8 +8,6 @@ description.workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 anyhow.workspace = true
 midly.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

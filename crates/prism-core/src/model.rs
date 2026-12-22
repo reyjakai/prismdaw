@@ -125,12 +125,98 @@ impl PrismSynthParams {
     pub fn presets() -> Vec<Self> {
         vec![
             Self::preset_truckin_lead(),
+            Self::preset_cyber_lead(),
+            Self::preset_cyber_bass(),
             Self::preset_truckin_bass(),
             Self::preset_moonlight_ep(),
             Self::preset_pumpkin_pad(),
             Self::preset_chiptune_square(),
             Self::preset_prism_bell(),
         ]
+    }
+
+    /// Razor-sharp wide-unison Harmor-inspired cyberpunk supersaw lead (modeled on DP3Softworks' Cyberspace lead).
+    pub fn preset_cyber_lead() -> Self {
+        Self {
+            preset_name: "Cyber Lead".into(),
+            timbre_morph: 0.08,
+            even_odd: 0.05,
+            harmonic_slope: 0.64,
+            resynth_profile: Some(vec![
+                0.78, 0.88, 0.78, 0.72, 0.82, 0.64, 0.56, 0.52,
+                0.58, 0.52, 0.46, 0.42, 0.44, 0.42, 0.38, 0.36,
+                0.34, 0.32, 0.30, 0.28, 0.26, 0.25, 0.24, 0.22,
+                0.20, 0.18, 0.16, 0.15, 0.14, 0.15, 0.16, 0.15,
+                0.14, 0.13, 0.12, 0.12, 0.13, 0.14, 0.15, 0.16,
+                0.17, 0.18, 0.18, 0.17, 0.16, 0.15, 0.14, 0.13,
+                0.12, 0.12, 0.11, 0.11, 0.10, 0.10, 0.09, 0.09,
+                0.08, 0.08, 0.07, 0.07, 0.06, 0.06, 0.05, 0.05,
+            ]),
+            resynth_mix: 0.65,
+            resynth_source: Some("Cyber Lead Harmonics".into()),
+            prism: 0.02,
+            harmonizer: 0.26,
+            pluck: 0.10,
+            filter_cutoff: 11000.0,
+            filter_resonance: 0.24,
+            filter_env_amt: 0.8,
+            filter_decay: 0.16,
+            phaser_mix: 0.22,
+            phaser_rate: 0.35,
+            phaser_width: 2.2,
+            unison_voices: 7,
+            unison_detune: 19.0,
+            unison_pan: 0.92,
+            attack: 0.002,
+            decay: 0.10,
+            sustain: 0.92,
+            release: 0.045,
+            drive: 0.30,
+            chorus_mix: 0.10,
+            reverb_mix: 0.06,
+        }
+    }
+
+    /// Fat wide-unison Harmor-inspired synth bass with gritty upper harmonics & phaser motion.
+    pub fn preset_cyber_bass() -> Self {
+        Self {
+            preset_name: "Cyber Bass".into(),
+            timbre_morph: 0.12,
+            even_odd: -0.05,
+            harmonic_slope: 0.78,
+            resynth_profile: Some(vec![
+                0.95, 1.00, 0.88, 0.38, 0.28, 0.44, 0.28, 0.38,
+                0.36, 0.28, 0.24, 0.26, 0.28, 0.24, 0.24, 0.24,
+                0.24, 0.21, 0.22, 0.20, 0.19, 0.19, 0.18, 0.18,
+                0.16, 0.16, 0.16, 0.15, 0.15, 0.15, 0.14, 0.14,
+                0.13, 0.13, 0.13, 0.12, 0.12, 0.12, 0.11, 0.11,
+                0.11, 0.10, 0.10, 0.10, 0.09, 0.09, 0.09, 0.09,
+                0.08, 0.08, 0.08, 0.08, 0.07, 0.07, 0.07, 0.07,
+                0.06, 0.06, 0.06, 0.06, 0.05, 0.05, 0.05, 0.05,
+            ]),
+            resynth_mix: 0.70,
+            resynth_source: Some("Cyber Bass Harmonics".into()),
+            prism: 0.0,
+            harmonizer: 0.12,
+            pluck: 0.16,
+            filter_cutoff: 2200.0,
+            filter_resonance: 0.34,
+            filter_env_amt: 1.8,
+            filter_decay: 0.16,
+            phaser_mix: 0.32,
+            phaser_rate: 0.28,
+            phaser_width: 2.5,
+            unison_voices: 5,
+            unison_detune: 16.0,
+            unison_pan: 0.70,
+            attack: 0.002,
+            decay: 0.12,
+            sustain: 0.88,
+            release: 0.04,
+            drive: 0.38,
+            chorus_mix: 0.06,
+            reverb_mix: 0.0,
+        }
     }
 
     /// Bright unison additive synth lead.
@@ -750,6 +836,13 @@ impl Project {
         );
 
         p
+    }
+
+    /// Built-in example song: "Cyberspace" (DP3Softworks, 140 BPM) powered 100% by pure-Rust
+    /// PrismSynth (`Cyber Lead` & `Cyber Bass`) + built-in drum synthesis — zero external dependencies!
+    pub fn demo_cyberspace() -> Self {
+        const EMBEDDED_CYBER: &str = include_str!("../assets/cyberspace.prism.json");
+        serde_json::from_str(EMBEDDED_CYBER).unwrap_or_else(|_| Self::demo_project())
     }
 
     /// Backwards-compatible alias for `demo_project()`.

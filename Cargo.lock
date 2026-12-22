@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "midly",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "prism-dsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -2260,12 +2260,13 @@ dependencies = [
  "prism-vst3",
  "rtrb",
  "rustfft",
+ "serde_json",
  "vorbis_rs",
 ]
 
 [[package]]
 name = "prism-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "egui",
@@ -2281,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "prism-vst3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "libloading",

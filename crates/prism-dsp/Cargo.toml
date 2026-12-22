@@ -17,3 +17,6 @@ rustfft.workspace = true
 vorbis_rs.workspace = true
 mp3lame-encoder.workspace = true
 lewton.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
