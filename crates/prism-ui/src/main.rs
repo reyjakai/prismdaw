@@ -297,6 +297,19 @@ mod tests {
         assert!(unique_colors.len() > 20, "Rendered UI should contain rich colors");
         eprintln!("CPU software render frame time (1440x880): {last_ms:.2} ms");
 
+        // Dump main workspace frame (Browser + Tracks + Piano Roll with grey ghosts & tools)
+        let write_ppm = |path: std::path::PathBuf, pixels: &[u32]| {
+            let mut bytes = Vec::with_capacity(32 + w * h * 3);
+            bytes.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+            for &px in pixels {
+                bytes.push(((px >> 16) & 0xFF) as u8);
+                bytes.push(((px >> 8) & 0xFF) as u8);
+                bytes.push((px & 0xFF) as u8);
+            }
+            std::fs::write(path, bytes).unwrap();
+        };
+        write_ppm(std::env::temp_dir().join("prismdaw_sw_main.ppm"), &fb);
+
         // Also smoke-render the floating Harmor-inspired PrismSynth knob/lever popup!
         app.open_active_synth_popup();
         for step in 0..3 {
@@ -314,15 +327,6 @@ mod tests {
             renderer.render(&mut fb, w, h, 1.0, Color32::from_rgb(24, 26, 30), &prims);
         }
 
-        // Dump PPM for visual inspection
-        let ppm_path = std::env::temp_dir().join("prismdaw_sw_frame.ppm");
-        let mut bytes = Vec::with_capacity(32 + w * h * 3);
-        bytes.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
-        for &px in &fb {
-            bytes.push(((px >> 16) & 0xFF) as u8);
-            bytes.push(((px >> 8) & 0xFF) as u8);
-            bytes.push((px & 0xFF) as u8);
-        }
-        std::fs::write(&ppm_path, bytes).unwrap();
+        write_ppm(std::env::temp_dir().join("prismdaw_sw_frame.ppm"), &fb);
     }
 }

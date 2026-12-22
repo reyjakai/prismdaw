@@ -1,6 +1,34 @@
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use prism_core::{Note, Project};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PianoRollTool {
+    Draw,
+    Select,
+    Delete,
+    Slice,
+}
+
+impl PianoRollTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            PianoRollTool::Draw => "Draw",
+            PianoRollTool::Select => "Select",
+            PianoRollTool::Delete => "Del",
+            PianoRollTool::Slice => "Slice",
+        }
+    }
+
+    pub fn shortcut_hint(self) -> &'static str {
+        match self {
+            PianoRollTool::Draw => "Draw tool (P): Click to place notes, drag to move, right-click to delete, Ctrl+Drag to box-select",
+            PianoRollTool::Select => "Select tool (E): Click & drag to box-select notes, drag selected notes together, Del to remove",
+            PianoRollTool::Delete => "Delete tool (D): Click or sweep over notes to erase",
+            PianoRollTool::Slice => "Slice tool (C): Click any note to split it at the grid snap line",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapGrid {
@@ -101,15 +129,27 @@ fn is_black_key(pitch: u8) -> bool {
     matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DragAction {
-    MoveNote {
-        note_id: u64,
+    MoveNotes {
+        anchor_note_id: u64,
+        anchor_orig_start: f64,
+        anchor_orig_pitch: i32,
         grab_beat_offset: f64,
-        last_pitch: u8,
+        last_preview_pitch: u8,
+        /// Original `(start_beat, pitch)` for every note moving together
+        orig_positions: HashMap<u64, (f64, i32)>,
     },
-    ResizeNote {
-        note_id: u64,
+    ResizeNotes {
+        anchor_note_id: u64,
+        anchor_orig_end: f64,
+        orig_durations: HashMap<u64, f64>,
+    },
+    MarqueeSelect {
+        start_pos: Pos2,
+        cur_pos: Pos2,
+        additive: bool,
+        base_selection: HashSet<u64>,
     },
     EraseSweep,
 }
@@ -122,6 +162,7 @@ pub enum PianoRollEvent {
 }
 
 pub struct PianoRollState {
+    pub tool: PianoRollTool,
     pub pixels_per_beat: f32,
     pub row_height: f32,
     pub scroll_x_beats: f32,
@@ -133,6 +174,7 @@ pub struct PianoRollState {
     pub show_velocity: bool,
     pub last_note_length: f64,
     pub selected_notes: HashSet<u64>,
+    clipboard: Vec<Note>,
     drag: Option<DragAction>,
     active_key_preview: Option<u8>,
 }
@@ -140,17 +182,19 @@ pub struct PianoRollState {
 impl Default for PianoRollState {
     fn default() -> Self {
         Self {
+            tool: PianoRollTool::Draw,
             pixels_per_beat: 64.0,
             row_height: 17.0,
             scroll_x_beats: 0.0,
-            top_pitch: 82.0, // Centered comfortably around lead melody range
+            top_pitch: 82.0,
             snap: SnapGrid::Quarter,
             ghost_notes: true,
             scale: ScaleKind::Minor,
-            scale_root: 9, // A Minor default
+            scale_root: 9,
             show_velocity: true,
             last_note_length: 0.5,
             selected_notes: HashSet::new(),
+            clipboard: Vec::new(),
             drag: None,
             active_key_preview: None,
         }
@@ -169,15 +213,48 @@ impl PianoRollState {
         follow_playhead: bool,
     ) -> Vec<PianoRollEvent> {
         let mut events = Vec::new();
+        let active_track_name = project
+            .tracks
+            .get(active_track_idx)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "Track".into());
 
-        // --- Piano Roll Toolbar ---
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("PIANO ROLL").strong().color(Color32::from_rgb(245, 165, 84)));
+        // --- Piano Roll Toolbar (with FL-style Draw / Select / Del / Slice tools!) ---
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("PIANO ROLL · {active_track_name}"))
+                    .strong()
+                    .color(Color32::from_rgb(245, 165, 84)),
+            );
             ui.separator();
 
+            for t in [
+                PianoRollTool::Draw,
+                PianoRollTool::Select,
+                PianoRollTool::Delete,
+                PianoRollTool::Slice,
+            ] {
+                let active = self.tool == t;
+                let btn = egui::Button::new(
+                    egui::RichText::new(t.label())
+                        .small()
+                        .strong()
+                        .color(if active { Color32::from_rgb(20, 22, 26) } else { Color32::from_gray(220) }),
+                )
+                .fill(if active {
+                    Color32::from_rgb(245, 168, 72)
+                } else {
+                    Color32::from_rgb(44, 48, 58)
+                });
+                if ui.add(btn).on_hover_text(t.shortcut_hint()).clicked() {
+                    self.tool = t;
+                }
+            }
+
+            ui.separator();
             ui.label("Snap:");
             egui::ComboBox::from_id_salt("pr_snap")
-                .width(56.0)
+                .width(54.0)
                 .selected_text(self.snap.label())
                 .show_ui(ui, |ui| {
                     for s in [
@@ -191,13 +268,14 @@ impl PianoRollState {
                     }
                 });
 
-            ui.checkbox(&mut self.ghost_notes, "Ghost");
+            ui.checkbox(&mut self.ghost_notes, "Ghost")
+                .on_hover_text("Show other tracks' notes subtly greyed out behind the active track");
             ui.checkbox(&mut self.show_velocity, "Vel");
 
             ui.separator();
             ui.label("Scale:");
             egui::ComboBox::from_id_salt("pr_root")
-                .width(40.0)
+                .width(38.0)
                 .selected_text(NOTE_NAMES[(self.scale_root % 12) as usize])
                 .show_ui(ui, |ui| {
                     for r in 0..12u8 {
@@ -205,7 +283,7 @@ impl PianoRollState {
                     }
                 });
             egui::ComboBox::from_id_salt("pr_scale")
-                .width(96.0)
+                .width(94.0)
                 .selected_text(self.scale.label())
                 .show_ui(ui, |ui| {
                     for sc in [
@@ -221,21 +299,24 @@ impl PianoRollState {
                 });
 
             ui.separator();
-            if ui.small_button("Dup").on_hover_text("Duplicate pattern/selected notes right after (Ctrl+B)").clicked() {
-                if self.duplicate_notes(project, active_pattern_id) {
-                    events.push(PianoRollEvent::ProjectModified);
-                }
+            if ui
+                .small_button("Dup")
+                .on_hover_text("Duplicate selected/all notes right after (Ctrl+B)")
+                .clicked()
+                && self.duplicate_notes(project, active_pattern_id)
+            {
+                events.push(PianoRollEvent::ProjectModified);
             }
-            if ui.small_button("Clear").clicked() {
-                if let Some(pat) = project.pattern_mut(active_pattern_id) {
-                    pat.notes.clear();
-                    self.selected_notes.clear();
-                    events.push(PianoRollEvent::ProjectModified);
-                }
+            if ui.small_button("Clear").clicked()
+                && let Some(pat) = project.pattern_mut(active_pattern_id)
+            {
+                pat.notes.clear();
+                self.selected_notes.clear();
+                events.push(PianoRollEvent::ProjectModified);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().slider_width = 72.0;
+                ui.spacing_mut().slider_width = 68.0;
                 ui.add(
                     egui::Slider::new(&mut self.pixels_per_beat, 20.0..=260.0)
                         .show_value(false)
@@ -245,19 +326,109 @@ impl PianoRollState {
             });
         });
 
-        // Keyboard shortcuts while Piano Roll is visible
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B)) {
-            if self.duplicate_notes(project, active_pattern_id) {
+        // Keyboard shortcuts (only when no TextEdit has focus)
+        if !ui.ctx().wants_keyboard_input() {
+            let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+            if !ctrl {
+                if ui.input(|i| i.key_pressed(egui::Key::P)) {
+                    self.tool = PianoRollTool::Draw;
+                } else if ui.input(|i| i.key_pressed(egui::Key::E)) {
+                    self.tool = PianoRollTool::Select;
+                } else if ui.input(|i| i.key_pressed(egui::Key::D)) {
+                    self.tool = PianoRollTool::Delete;
+                } else if ui.input(|i| i.key_pressed(egui::Key::C)) {
+                    self.tool = PianoRollTool::Slice;
+                }
+            }
+            if ctrl && ui.input(|i| i.key_pressed(egui::Key::A)) {
+                if let Some(pat) = project.pattern(active_pattern_id) {
+                    self.selected_notes = pat.notes.iter().map(|n| n.id).collect();
+                }
+            }
+            if ctrl && ui.input(|i| i.key_pressed(egui::Key::B)) {
+                if self.duplicate_notes(project, active_pattern_id) {
+                    events.push(PianoRollEvent::ProjectModified);
+                }
+            }
+            if ctrl && ui.input(|i| i.key_pressed(egui::Key::C)) && !self.selected_notes.is_empty() {
+                if let Some(pat) = project.pattern(active_pattern_id) {
+                    self.clipboard = pat
+                        .notes
+                        .iter()
+                        .filter(|n| self.selected_notes.contains(&n.id))
+                        .cloned()
+                        .collect();
+                }
+            }
+            if ctrl && ui.input(|i| i.key_pressed(egui::Key::V)) && !self.clipboard.is_empty() {
+                let min_s = self
+                    .clipboard
+                    .iter()
+                    .map(|n| n.start_beat)
+                    .fold(f64::MAX, f64::min);
+                let paste_at = self.snap.snap_floor(playhead_beat);
+                let mut new_notes = Vec::with_capacity(self.clipboard.len());
+                let mut new_sel = HashSet::new();
+                for n in &self.clipboard {
+                    let nid = project.alloc_id();
+                    new_sel.insert(nid);
+                    new_notes.push(Note {
+                        id: nid,
+                        pitch: n.pitch,
+                        start_beat: (n.start_beat - min_s + paste_at).max(0.0),
+                        duration_beats: n.duration_beats,
+                        velocity: n.velocity,
+                    });
+                }
+                if let Some(pat) = project.pattern_mut(active_pattern_id) {
+                    pat.notes.extend(new_notes);
+                    let max_end = pat
+                        .notes
+                        .iter()
+                        .map(|n| n.start_beat + n.duration_beats)
+                        .fold(pat.length_beats, f64::max);
+                    pat.length_beats = (max_end / 4.0).ceil() * 4.0;
+                }
+                self.selected_notes = new_sel;
                 events.push(PianoRollEvent::ProjectModified);
             }
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-            && !self.selected_notes.is_empty()
-        {
-            if let Some(pat) = project.pattern_mut(active_pattern_id) {
-                pat.notes.retain(|n| !self.selected_notes.contains(&n.id));
-                self.selected_notes.clear();
-                events.push(PianoRollEvent::ProjectModified);
+            if ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+                && !self.selected_notes.is_empty()
+            {
+                if let Some(pat) = project.pattern_mut(active_pattern_id) {
+                    pat.notes.retain(|n| !self.selected_notes.contains(&n.id));
+                    self.selected_notes.clear();
+                    events.push(PianoRollEvent::ProjectModified);
+                }
+            }
+            // Arrow-key transpose / nudge selected notes!
+            if !self.selected_notes.is_empty() {
+                let pitch_delta = if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                    if shift { 12 } else { 1 }
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                    if shift { -12 } else { -1 }
+                } else {
+                    0
+                };
+                let step = if self.snap == SnapGrid::Free { 0.25 } else { self.snap.beats() };
+                let beat_delta = if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    step
+                } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    -step
+                } else {
+                    0.0
+                };
+                if (pitch_delta != 0 || beat_delta != 0.0)
+                    && let Some(pat) = project.pattern_mut(active_pattern_id)
+                {
+                    for n in &mut pat.notes {
+                        if self.selected_notes.contains(&n.id) {
+                            n.pitch = (n.pitch as i32 + pitch_delta).clamp(0, 127) as u8;
+                            n.start_beat = (n.start_beat + beat_delta).max(0.0);
+                        }
+                    }
+                    events.push(PianoRollEvent::ProjectModified);
+                }
             }
         }
 
@@ -331,14 +502,12 @@ impl PianoRollState {
 
                 if ctrl {
                     self.pixels_per_beat = (self.pixels_per_beat * factor).clamp(20.0, 260.0);
-                    // Gently scale note height together with horizontal zoom so notes grow visibly bigger!
                     let v_factor = 1.0 + (factor - 1.0) * 0.55;
                     self.row_height = (self.row_height * v_factor).clamp(11.0, 34.0);
                 } else if alt {
                     self.row_height = (self.row_height * factor).clamp(10.0, 38.0);
                 }
 
-                // Keep the beat & pitch under the mouse cursor locked in place
                 self.scroll_x_beats = (anchor_beat - cursor_x / self.pixels_per_beat).max(0.0);
                 self.top_pitch = (anchor_pitch + cursor_y / self.row_height).clamp(24.0, 127.0);
             } else if shift || scroll_delta.x.abs() > scroll_delta.y.abs() {
@@ -394,8 +563,18 @@ impl PianoRollState {
             let x = beat_to_x(b as f64);
             let is_bar = b % 4 == 0;
             ruler_painter.line_segment(
-                [Pos2::new(x, ruler_rect.min.y + if is_bar { 2.0 } else { 12.0 }), Pos2::new(x, ruler_rect.max.y)],
-                Stroke::new(1.0_f32, if is_bar { Color32::from_gray(145) } else { Color32::from_gray(75) }),
+                [
+                    Pos2::new(x, ruler_rect.min.y + if is_bar { 2.0 } else { 12.0 }),
+                    Pos2::new(x, ruler_rect.max.y),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    if is_bar {
+                        Color32::from_gray(145)
+                    } else {
+                        Color32::from_gray(75)
+                    },
+                ),
             );
             if is_bar {
                 let bar_num = b / 4 + 1;
@@ -449,7 +628,11 @@ impl PianoRollState {
                 [Pos2::new(grid_rect.min.x, y1), Pos2::new(grid_rect.max.x, y1)],
                 Stroke::new(
                     if p % 12 == 0 { 1.1_f32 } else { 0.5_f32 },
-                    if p % 12 == 0 { Color32::from_rgb(68, 72, 86) } else { Color32::from_rgb(44, 47, 56) },
+                    if p % 12 == 0 {
+                        Color32::from_rgb(68, 72, 86)
+                    } else {
+                        Color32::from_rgb(44, 47, 56)
+                    },
                 ),
             );
 
@@ -461,7 +644,10 @@ impl PianoRollState {
             } else {
                 Color32::from_rgb(218, 220, 226)
             };
-            let key_rect = Rect::from_min_max(Pos2::new(keys_rect.min.x, y0), Pos2::new(keys_rect.max.x - 1.0, y1 - 0.5));
+            let key_rect = Rect::from_min_max(
+                Pos2::new(keys_rect.min.x, y0),
+                Pos2::new(keys_rect.max.x - 1.0, y1 - 0.5),
+            );
             keys_painter.rect_filled(key_rect, 1.0, key_color);
             if p % 12 == 0 || self.row_height >= 16.0 {
                 let oct = (p as i32 / 12) - 1;
@@ -471,7 +657,11 @@ impl PianoRollState {
                     egui::Align2::RIGHT_CENTER,
                     label,
                     egui::FontId::monospace(9.5),
-                    if black { Color32::from_gray(165) } else { Color32::from_gray(42) },
+                    if black {
+                        Color32::from_gray(165)
+                    } else {
+                        Color32::from_gray(42)
+                    },
                 );
             }
         }
@@ -486,7 +676,10 @@ impl PianoRollState {
                 if let Some(old_p) = self.active_key_preview {
                     events.push(PianoRollEvent::PreviewOff { pitch: old_p });
                 }
-                events.push(PianoRollEvent::PreviewOn { pitch: p, velocity: 0.85 });
+                events.push(PianoRollEvent::PreviewOn {
+                    pitch: p,
+                    velocity: 0.85,
+                });
                 self.active_key_preview = Some(p);
             }
         } else if let Some(old_p) = self.active_key_preview.take() {
@@ -494,9 +687,14 @@ impl PianoRollState {
         }
 
         // --- Draw Vertical Beat & Snap Grid Lines ---
-        let sub_step = if self.snap == SnapGrid::Free { 0.25 } else { self.snap.beats().min(0.5) };
+        let sub_step = if self.snap == SnapGrid::Free {
+            0.25
+        } else {
+            self.snap.beats().min(0.5)
+        };
         let start_sub = (self.scroll_x_beats as f64 / sub_step).floor().max(0.0) as i64;
-        let end_sub = ((self.scroll_x_beats as f64 + visible_beats as f64) / sub_step).ceil() as i64;
+        let end_sub =
+            ((self.scroll_x_beats as f64 + visible_beats as f64) / sub_step).ceil() as i64;
         for s in start_sub..=end_sub {
             let b = s as f64 * sub_step;
             let x = beat_to_x(b);
@@ -515,8 +713,12 @@ impl PianoRollState {
             );
         }
 
-        // --- Draw Ghost Notes from Other Tracks ---
+        // --- Draw Subtle Greyed-Out Translucent Ghost Notes from Other Tracks (FL Studio style!) ---
         if self.ghost_notes {
+            let ghost_fill = Color32::from_rgba_unmultiplied(150, 162, 178, 36);
+            let ghost_stroke = Color32::from_rgba_unmultiplied(185, 198, 215, 28);
+            let mut seen_ghosts: HashSet<(u8, i64)> = HashSet::new();
+
             for (ti, track) in project.tracks.iter().enumerate() {
                 if ti == active_track_idx {
                     continue;
@@ -524,24 +726,33 @@ impl PianoRollState {
                 if let Some(clip) = track.clips.first()
                     && let Some(pat) = project.pattern(clip.pattern_id)
                 {
-                    let ghost_col = Color32::from_rgba_unmultiplied(
-                        track.color[0],
-                        track.color[1],
-                        track.color[2],
-                        48,
-                    );
                     for n in &pat.notes {
                         let x0 = beat_to_x(n.start_beat);
                         let x1 = beat_to_x(n.start_beat + n.duration_beats);
                         let y0 = pitch_to_y(n.pitch) + 1.0;
                         let y1 = y0 + self.row_height - 2.0;
-                        if x1 < grid_rect.min.x || x0 > grid_rect.max.x {
+                        if x1 < grid_rect.min.x
+                            || x0 > grid_rect.max.x
+                            || y1 < grid_rect.min.y
+                            || y0 > grid_rect.max.y
+                        {
                             continue;
                         }
-                        grid_painter.rect_filled(
-                            Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1.max(x0 + 3.0), y1)),
+                        // Avoid stacking 4 translucent drum hits on the exact same pitch+beat into opaque white
+                        let key = (n.pitch, (n.start_beat * 16.0).round() as i64);
+                        if !seen_ghosts.insert(key) {
+                            continue;
+                        }
+                        let r = Rect::from_min_max(
+                            Pos2::new(x0, y0),
+                            Pos2::new(x1.max(x0 + 3.0), y1),
+                        );
+                        grid_painter.rect_filled(r, 2.0, ghost_fill);
+                        grid_painter.rect_stroke(
+                            r,
                             2.0,
-                            ghost_col,
+                            Stroke::new(0.6_f32, ghost_stroke),
+                            egui::StrokeKind::Inside,
                         );
                     }
                 }
@@ -555,15 +766,17 @@ impl PianoRollState {
             .map(|t| Color32::from_rgb(t.color[0], t.color[1], t.color[2]))
             .unwrap_or(Color32::from_rgb(138, 224, 152));
 
-        // --- Handle FL Studio-style Mouse Editing on Grid ---
+        // --- Handle FL Studio-style Tool & Mouse Editing on Grid ---
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         let primary_pressed = grid_resp.hovered() && ui.input(|i| i.pointer.primary_pressed());
         let primary_down = ui.input(|i| i.pointer.primary_down());
         let secondary_pressed = grid_resp.hovered() && ui.input(|i| i.pointer.secondary_pressed());
         let secondary_down = ui.input(|i| i.pointer.secondary_down());
+        let (ctrl_held, shift_held) =
+            ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
 
         if let Some(pos) = pointer_pos {
-            // Find note under cursor
+            // Find active-track note under cursor
             let hit_note = project.pattern(active_pattern_id).and_then(|pat| {
                 pat.notes.iter().rev().find_map(|n| {
                     let x0 = beat_to_x(n.start_beat);
@@ -579,12 +792,24 @@ impl PianoRollState {
                 })
             });
 
-            if let Some((_, _, _, _, true)) = hit_note {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            if grid_resp.hovered() {
+                if let Some((_, _, _, _, true)) = hit_note
+                    && matches!(self.tool, PianoRollTool::Draw | PianoRollTool::Select)
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                } else if self.tool == PianoRollTool::Select || ctrl_held {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
             }
 
-            // Right-click / right-drag erase (classic FL Studio!)
-            if secondary_pressed || (secondary_down && matches!(self.drag, Some(DragAction::EraseSweep))) {
+            // Right-click / right-drag erase OR Delete tool sweep
+            let erasing = secondary_pressed
+                || (secondary_down && matches!(self.drag, Some(DragAction::EraseSweep)))
+                || (self.tool == PianoRollTool::Delete
+                    && (primary_pressed
+                        || (primary_down && matches!(self.drag, Some(DragAction::EraseSweep)))));
+
+            if erasing {
                 self.drag = Some(DragAction::EraseSweep);
                 if let Some((nid, _, _, _, _)) = hit_note
                     && let Some(pat) = project.pattern_mut(active_pattern_id)
@@ -594,114 +819,310 @@ impl PianoRollState {
                     events.push(PianoRollEvent::ProjectModified);
                 }
             } else if primary_pressed {
-                if let Some((nid, n_start, n_dur, n_pitch, on_edge)) = hit_note {
-                    self.last_note_length = n_dur;
-                    if !ui.input(|i| i.modifiers.shift) {
-                        self.selected_notes.clear();
-                    }
-                    self.selected_notes.insert(nid);
-
-                    if on_edge {
-                        self.drag = Some(DragAction::ResizeNote { note_id: nid });
-                    } else {
-                        let grab_off = x_to_beat(pos.x) - n_start;
-                        self.drag = Some(DragAction::MoveNote {
-                            note_id: nid,
-                            grab_beat_offset: grab_off,
-                            last_pitch: n_pitch,
-                        });
-                        events.push(PianoRollEvent::PreviewOn {
-                            pitch: n_pitch,
-                            velocity: 0.82,
-                        });
-                    }
-                } else {
-                    // Paint a new note right where clicked!
-                    let pitch = y_to_pitch(pos.y);
-                    let raw_beat = x_to_beat(pos.x);
-                    let start_beat = self.snap.snap_floor(raw_beat);
-                    let dur = self.last_note_length.max(0.125);
-                    let nid = project.alloc_id();
-                    if let Some(pat) = project.pattern_mut(active_pattern_id) {
-                        pat.notes.push(Note {
-                            id: nid,
-                            pitch,
-                            start_beat,
-                            duration_beats: dur,
-                            velocity: 0.85,
-                        });
-                        if start_beat + dur > pat.length_beats {
-                            pat.length_beats = ((start_beat + dur) / 4.0).ceil() * 4.0;
+                match self.tool {
+                    PianoRollTool::Slice => {
+                        if let Some((nid, n_start, n_dur, n_pitch, _)) = hit_note {
+                            let cut_beat = self.snap.snap(x_to_beat(pos.x));
+                            if cut_beat > n_start + 0.03 && cut_beat < n_start + n_dur - 0.03 {
+                                let new_id = project.alloc_id();
+                                if let Some(pat) = project.pattern_mut(active_pattern_id)
+                                    && let Some(orig) = pat.notes.iter_mut().find(|n| n.id == nid)
+                                {
+                                    let vel = orig.velocity;
+                                    let right_dur = (n_start + n_dur) - cut_beat;
+                                    orig.duration_beats = cut_beat - n_start;
+                                    pat.notes.push(Note {
+                                        id: new_id,
+                                        pitch: n_pitch,
+                                        start_beat: cut_beat,
+                                        duration_beats: right_dur,
+                                        velocity: vel,
+                                    });
+                                    events.push(PianoRollEvent::ProjectModified);
+                                }
+                            }
                         }
                     }
-                    self.selected_notes.clear();
-                    self.selected_notes.insert(nid);
-                    self.drag = Some(DragAction::MoveNote {
-                        note_id: nid,
-                        grab_beat_offset: 0.0,
-                        last_pitch: pitch,
-                    });
-                    events.push(PianoRollEvent::PreviewOn {
-                        pitch,
-                        velocity: 0.85,
-                    });
-                    events.push(PianoRollEvent::ProjectModified);
+                    PianoRollTool::Select => {
+                        if let Some((nid, n_start, n_dur, n_pitch, on_edge)) = hit_note {
+                            self.last_note_length = n_dur;
+                            if shift_held {
+                                if self.selected_notes.contains(&nid) {
+                                    self.selected_notes.remove(&nid);
+                                } else {
+                                    self.selected_notes.insert(nid);
+                                }
+                            } else if !self.selected_notes.contains(&nid) {
+                                self.selected_notes.clear();
+                                self.selected_notes.insert(nid);
+                            }
+                            if on_edge {
+                                let mut orig_durations = HashMap::new();
+                                if let Some(pat) = project.pattern(active_pattern_id) {
+                                    for n in &pat.notes {
+                                        if self.selected_notes.contains(&n.id) {
+                                            orig_durations.insert(n.id, n.duration_beats);
+                                        }
+                                    }
+                                }
+                                self.drag = Some(DragAction::ResizeNotes {
+                                    anchor_note_id: nid,
+                                    anchor_orig_end: n_start + n_dur,
+                                    orig_durations,
+                                });
+                            } else if self.selected_notes.contains(&nid) {
+                                let mut orig_positions = HashMap::new();
+                                if let Some(pat) = project.pattern(active_pattern_id) {
+                                    for n in &pat.notes {
+                                        if self.selected_notes.contains(&n.id) {
+                                            orig_positions.insert(n.id, (n.start_beat, n.pitch as i32));
+                                        }
+                                    }
+                                }
+                                self.drag = Some(DragAction::MoveNotes {
+                                    anchor_note_id: nid,
+                                    anchor_orig_start: n_start,
+                                    anchor_orig_pitch: n_pitch as i32,
+                                    grab_beat_offset: x_to_beat(pos.x) - n_start,
+                                    last_preview_pitch: n_pitch,
+                                    orig_positions,
+                                });
+                                events.push(PianoRollEvent::PreviewOn {
+                                    pitch: n_pitch,
+                                    velocity: 0.82,
+                                });
+                            }
+                        } else {
+                            // Start box marquee selection!
+                            let base = if shift_held {
+                                self.selected_notes.clone()
+                            } else {
+                                self.selected_notes.clear();
+                                HashSet::new()
+                            };
+                            self.drag = Some(DragAction::MarqueeSelect {
+                                start_pos: pos,
+                                cur_pos: pos,
+                                additive: shift_held,
+                                base_selection: base,
+                            });
+                        }
+                    }
+                    PianoRollTool::Draw => {
+                        if ctrl_held {
+                            // FL Studio shortcut: Ctrl+Drag in Draw mode starts box marquee select!
+                            let base = if shift_held {
+                                self.selected_notes.clone()
+                            } else {
+                                self.selected_notes.clear();
+                                HashSet::new()
+                            };
+                            self.drag = Some(DragAction::MarqueeSelect {
+                                start_pos: pos,
+                                cur_pos: pos,
+                                additive: shift_held,
+                                base_selection: base,
+                            });
+                        } else if let Some((nid, n_start, n_dur, n_pitch, on_edge)) = hit_note {
+                            self.last_note_length = n_dur;
+                            if !shift_held && !self.selected_notes.contains(&nid) {
+                                self.selected_notes.clear();
+                            }
+                            self.selected_notes.insert(nid);
+
+                            if on_edge {
+                                let mut orig_durations = HashMap::new();
+                                if let Some(pat) = project.pattern(active_pattern_id) {
+                                    for n in &pat.notes {
+                                        if self.selected_notes.contains(&n.id) {
+                                            orig_durations.insert(n.id, n.duration_beats);
+                                        }
+                                    }
+                                }
+                                self.drag = Some(DragAction::ResizeNotes {
+                                    anchor_note_id: nid,
+                                    anchor_orig_end: n_start + n_dur,
+                                    orig_durations,
+                                });
+                            } else {
+                                let mut orig_positions = HashMap::new();
+                                if let Some(pat) = project.pattern(active_pattern_id) {
+                                    for n in &pat.notes {
+                                        if self.selected_notes.contains(&n.id) {
+                                            orig_positions.insert(n.id, (n.start_beat, n.pitch as i32));
+                                        }
+                                    }
+                                }
+                                self.drag = Some(DragAction::MoveNotes {
+                                    anchor_note_id: nid,
+                                    anchor_orig_start: n_start,
+                                    anchor_orig_pitch: n_pitch as i32,
+                                    grab_beat_offset: x_to_beat(pos.x) - n_start,
+                                    last_preview_pitch: n_pitch,
+                                    orig_positions,
+                                });
+                                events.push(PianoRollEvent::PreviewOn {
+                                    pitch: n_pitch,
+                                    velocity: 0.82,
+                                });
+                            }
+                        } else {
+                            // Normal click on empty grid: paint a new note!
+                            let pitch = y_to_pitch(pos.y);
+                            let raw_beat = x_to_beat(pos.x);
+                            let start_beat = self.snap.snap_floor(raw_beat);
+                            let dur = self.last_note_length.max(0.125);
+                            let nid = project.alloc_id();
+                            if let Some(pat) = project.pattern_mut(active_pattern_id) {
+                                pat.notes.push(Note {
+                                    id: nid,
+                                    pitch,
+                                    start_beat,
+                                    duration_beats: dur,
+                                    velocity: 0.85,
+                                });
+                                if start_beat + dur > pat.length_beats {
+                                    pat.length_beats = ((start_beat + dur) / 4.0).ceil() * 4.0;
+                                }
+                            }
+                            self.selected_notes.clear();
+                            self.selected_notes.insert(nid);
+                            let mut orig_positions = HashMap::new();
+                            orig_positions.insert(nid, (start_beat, pitch as i32));
+                            self.drag = Some(DragAction::MoveNotes {
+                                anchor_note_id: nid,
+                                anchor_orig_start: start_beat,
+                                anchor_orig_pitch: pitch as i32,
+                                grab_beat_offset: 0.0,
+                                last_preview_pitch: pitch,
+                                orig_positions,
+                            });
+                            events.push(PianoRollEvent::PreviewOn {
+                                pitch,
+                                velocity: 0.85,
+                            });
+                            events.push(PianoRollEvent::ProjectModified);
+                        }
+                    }
+                    PianoRollTool::Delete => {}
                 }
             }
 
             // Active drag updates
-            if primary_down && let Some(action) = self.drag {
+            if primary_down && let Some(action) = self.drag.clone() {
                 match action {
-                    DragAction::MoveNote {
-                        note_id,
+                    DragAction::MoveNotes {
+                        anchor_note_id,
+                        anchor_orig_start,
+                        anchor_orig_pitch,
                         grab_beat_offset,
-                        last_pitch,
+                        last_preview_pitch,
+                        orig_positions,
                     } => {
-                        let new_pitch = y_to_pitch(pos.y);
-                        let new_start = self.snap.snap((x_to_beat(pos.x) - grab_beat_offset).max(0.0));
+                        let new_anchor_pitch = y_to_pitch(pos.y) as i32;
+                        let new_anchor_start =
+                            self.snap.snap((x_to_beat(pos.x) - grab_beat_offset).max(0.0));
+                        let delta_beat = new_anchor_start - anchor_orig_start;
+                        let delta_pitch = new_anchor_pitch - anchor_orig_pitch;
+
                         let mut changed = false;
-                        if let Some(pat) = project.pattern_mut(active_pattern_id)
-                            && let Some(n) = pat.notes.iter_mut().find(|n| n.id == note_id)
-                        {
-                            if n.pitch != new_pitch || (n.start_beat - new_start).abs() > 1e-4 {
-                                n.pitch = new_pitch;
-                                n.start_beat = new_start;
-                                changed = true;
+                        if let Some(pat) = project.pattern_mut(active_pattern_id) {
+                            for n in &mut pat.notes {
+                                if let Some(&(os, op)) = orig_positions.get(&n.id) {
+                                    let ns = (os + delta_beat).max(0.0);
+                                    let np = (op + delta_pitch).clamp(0, 127) as u8;
+                                    if n.pitch != np || (n.start_beat - ns).abs() > 1e-4 {
+                                        n.pitch = np;
+                                        n.start_beat = ns;
+                                        changed = true;
+                                    }
+                                }
                             }
                         }
-                        if new_pitch != last_pitch {
-                            events.push(PianoRollEvent::PreviewOff { pitch: last_pitch });
+                        let preview_p = new_anchor_pitch.clamp(0, 127) as u8;
+                        if preview_p != last_preview_pitch {
+                            events.push(PianoRollEvent::PreviewOff {
+                                pitch: last_preview_pitch,
+                            });
                             events.push(PianoRollEvent::PreviewOn {
-                                pitch: new_pitch,
+                                pitch: preview_p,
                                 velocity: 0.82,
                             });
-                            self.drag = Some(DragAction::MoveNote {
-                                note_id,
+                            self.drag = Some(DragAction::MoveNotes {
+                                anchor_note_id,
+                                anchor_orig_start,
+                                anchor_orig_pitch,
                                 grab_beat_offset,
-                                last_pitch: new_pitch,
+                                last_preview_pitch: preview_p,
+                                orig_positions,
                             });
                         }
                         if changed {
                             events.push(PianoRollEvent::ProjectModified);
                         }
                     }
-                    DragAction::ResizeNote { note_id } => {
-                        let end_beat = self.snap.snap(x_to_beat(pos.x));
+                    DragAction::ResizeNotes {
+                        anchor_note_id,
+                        anchor_orig_end,
+                        orig_durations,
+                    } => {
+                        let cur_end = self.snap.snap(x_to_beat(pos.x));
+                        let delta_dur = cur_end - anchor_orig_end;
                         let min_dur = if self.snap == SnapGrid::Free {
                             0.0625
                         } else {
                             self.snap.beats()
                         };
-                        if let Some(pat) = project.pattern_mut(active_pattern_id)
-                            && let Some(n) = pat.notes.iter_mut().find(|n| n.id == note_id)
-                        {
-                            let new_dur = (end_beat - n.start_beat).max(min_dur);
-                            if (n.duration_beats - new_dur).abs() > 1e-4 {
-                                n.duration_beats = new_dur;
-                                self.last_note_length = new_dur;
-                                events.push(PianoRollEvent::ProjectModified);
+                        let mut changed = false;
+                        if let Some(pat) = project.pattern_mut(active_pattern_id) {
+                            for n in &mut pat.notes {
+                                if let Some(&od) = orig_durations.get(&n.id) {
+                                    let nd = (od + delta_dur).max(min_dur);
+                                    if (n.duration_beats - nd).abs() > 1e-4 {
+                                        n.duration_beats = nd;
+                                        if n.id == anchor_note_id {
+                                            self.last_note_length = nd;
+                                        }
+                                        changed = true;
+                                    }
+                                }
                             }
                         }
+                        if changed {
+                            events.push(PianoRollEvent::ProjectModified);
+                        }
+                    }
+                    DragAction::MarqueeSelect {
+                        start_pos,
+                        additive,
+                        base_selection,
+                        ..
+                    } => {
+                        let sel_rect = Rect::from_two_pos(start_pos, pos);
+                        let mut next_sel = if additive {
+                            base_selection.clone()
+                        } else {
+                            HashSet::new()
+                        };
+                        if let Some(pat) = project.pattern(active_pattern_id) {
+                            for n in &pat.notes {
+                                let x0 = beat_to_x(n.start_beat);
+                                let x1 = beat_to_x(n.start_beat + n.duration_beats).max(x0 + 5.0);
+                                let y0 = pitch_to_y(n.pitch) + 1.0;
+                                let y1 = y0 + self.row_height - 2.0;
+                                let nr = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+                                if nr.intersects(sel_rect) {
+                                    next_sel.insert(n.id);
+                                }
+                            }
+                        }
+                        self.selected_notes = next_sel;
+                        self.drag = Some(DragAction::MarqueeSelect {
+                            start_pos,
+                            cur_pos: pos,
+                            additive,
+                            base_selection,
+                        });
                     }
                     DragAction::EraseSweep => {}
                 }
@@ -709,8 +1130,13 @@ impl PianoRollState {
         }
 
         if !primary_down && !secondary_down {
-            if let Some(DragAction::MoveNote { last_pitch, .. }) = self.drag.take() {
-                events.push(PianoRollEvent::PreviewOff { pitch: last_pitch });
+            if let Some(DragAction::MoveNotes {
+                last_preview_pitch, ..
+            }) = self.drag.take()
+            {
+                events.push(PianoRollEvent::PreviewOff {
+                    pitch: last_preview_pitch,
+                });
             } else {
                 self.drag = None;
             }
@@ -723,13 +1149,17 @@ impl PianoRollState {
                 let x1 = beat_to_x(n.start_beat + n.duration_beats).max(x0 + 5.0);
                 let y0 = pitch_to_y(n.pitch) + 1.0;
                 let y1 = y0 + self.row_height - 2.0;
-                if x1 < grid_rect.min.x || x0 > grid_rect.max.x || y1 < grid_rect.min.y || y0 > grid_rect.max.y {
+                if x1 < grid_rect.min.x
+                    || x0 > grid_rect.max.x
+                    || y1 < grid_rect.min.y
+                    || y0 > grid_rect.max.y
+                {
                     continue;
                 }
                 let selected = self.selected_notes.contains(&n.id);
                 let vel_boost = 0.55 + 0.45 * n.velocity;
                 let fill = if selected {
-                    Color32::from_rgb(255, 224, 120)
+                    Color32::from_rgb(255, 130, 96)
                 } else {
                     Color32::from_rgb(
                         (track_color.r() as f32 * vel_boost) as u8,
@@ -743,8 +1173,12 @@ impl PianoRollState {
                     rect,
                     3.0,
                     Stroke::new(
-                        if selected { 1.6_f32 } else { 0.8_f32 },
-                        if selected { Color32::WHITE } else { Color32::from_rgba_unmultiplied(15, 18, 22, 190) },
+                        if selected { 1.8_f32 } else { 0.8_f32 },
+                        if selected {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgba_unmultiplied(15, 18, 22, 190)
+                        },
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -763,6 +1197,25 @@ impl PianoRollState {
             }
         }
 
+        // --- Draw Active Marquee Box Selection Overlay ---
+        if let Some(DragAction::MarqueeSelect {
+            start_pos, cur_pos, ..
+        }) = &self.drag
+        {
+            let sel_rect = Rect::from_two_pos(*start_pos, *cur_pos);
+            grid_painter.rect_filled(
+                sel_rect,
+                2.0,
+                Color32::from_rgba_unmultiplied(245, 155, 80, 42),
+            );
+            grid_painter.rect_stroke(
+                sel_rect,
+                2.0,
+                Stroke::new(1.5_f32, Color32::from_rgb(255, 185, 95)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         // --- Draw Playhead Line ---
         let ph_x = beat_to_x(playhead_beat);
         if ph_x >= grid_rect.min.x && ph_x <= grid_rect.max.x {
@@ -770,7 +1223,11 @@ impl PianoRollState {
                 [Pos2::new(ph_x, grid_rect.min.y), Pos2::new(ph_x, grid_rect.max.y)],
                 Stroke::new(1.8_f32, Color32::from_rgb(90, 240, 155)),
             );
-            ruler_painter.circle_filled(Pos2::new(ph_x, ruler_rect.max.y - 4.0), 4.0, Color32::from_rgb(90, 240, 155));
+            ruler_painter.circle_filled(
+                Pos2::new(ph_x, ruler_rect.max.y - 4.0),
+                4.0,
+                Color32::from_rgb(90, 240, 155),
+            );
         }
 
         // --- Velocity Lane ---
@@ -780,7 +1237,8 @@ impl PianoRollState {
                 && let Some(pos) = vel_resp.interact_pointer_pos()
             {
                 let target_beat = x_to_beat(pos.x);
-                let new_vel = (1.0 - (pos.y - vel_rect.min.y) / vel_rect.height()).clamp(0.08, 1.0);
+                let new_vel =
+                    (1.0 - (pos.y - vel_rect.min.y) / vel_rect.height()).clamp(0.08, 1.0);
                 let tol = (14.0 / self.pixels_per_beat) as f64;
                 if let Some(pat) = project.pattern_mut(active_pattern_id) {
                     let mut changed = false;
@@ -818,11 +1276,14 @@ impl PianoRollState {
                     }
                     let y_top = vel_rect.max.y - n.velocity * (vel_rect.height() - 6.0);
                     let col = if self.selected_notes.contains(&n.id) {
-                        Color32::from_rgb(255, 224, 120)
+                        Color32::from_rgb(255, 130, 96)
                     } else {
                         track_color
                     };
-                    vp.line_segment([Pos2::new(x, vel_rect.max.y - 2.0), Pos2::new(x, y_top)], Stroke::new(3.0_f32, col));
+                    vp.line_segment(
+                        [Pos2::new(x, vel_rect.max.y - 2.0), Pos2::new(x, y_top)],
+                        Stroke::new(3.0_f32, col),
+                    );
                     vp.circle_filled(Pos2::new(x, y_top), 3.0, col);
                 }
             }

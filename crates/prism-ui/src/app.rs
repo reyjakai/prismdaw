@@ -1,4 +1,4 @@
-use crate::browser::{BrowserAction, BrowserState};
+use crate::browser::{BrowserAction, BrowserDragPayload, BrowserState};
 use crate::mixer::{MixerEvent, show_mixer_panel};
 use crate::piano_roll::{PianoRollEvent, PianoRollState};
 use crate::playlist::{PlaylistEvent, PlaylistState};
@@ -201,6 +201,7 @@ pub struct PrismApp {
     user_presets: Vec<PrismSynthParams>,
     save_preset_open: bool,
     save_preset_buf: String,
+    dragging_browser: Option<BrowserDragPayload>,
     pub exit_requested: bool,
 }
 
@@ -278,6 +279,7 @@ impl PrismApp {
             user_presets,
             save_preset_open: false,
             save_preset_buf: String::new(),
+            dragging_browser: None,
             exit_requested: false,
         };
 
@@ -502,11 +504,128 @@ impl PrismApp {
 
     fn select_track(&mut self, idx: usize) {
         if idx < self.project.tracks.len() {
+            if self.active_track_idx != idx {
+                self.piano_roll.selected_notes.clear();
+            }
             self.active_track_idx = idx;
             if let Some(clip) = self.project.tracks[idx].clips.first() {
                 self.active_pattern_id = clip.pattern_id;
             }
         }
+    }
+
+    fn apply_browser_payload_to_track(&mut self, track_idx: usize, payload: BrowserDragPayload) {
+        if track_idx >= self.project.tracks.len() {
+            return;
+        }
+        self.select_track(track_idx);
+        match payload {
+            BrowserDragPayload::Sample(path) => match load_sample_file(&path) {
+                Ok(loaded) => {
+                    if let Some(track) = self.project.tracks.get_mut(track_idx) {
+                        let tid = track.id;
+                        self.open_vst_editors.remove(&tid);
+                        self.vst_editor_handles.remove(&tid);
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            track.name = stem.to_string();
+                        }
+                        let mut sp = match &track.instrument {
+                            InstrumentKind::Sampler(existing) => existing.clone(),
+                            _ => SamplerParams::drum(BuiltinDrum::Kick, None),
+                        };
+                        sp.sample_path = Some(loaded.path.clone());
+                        track.instrument = InstrumentKind::Sampler(sp);
+                        let tname = track.name.clone();
+                        self.sync_project();
+                        self.engine.send(AudioCommand::SetLoadedSample {
+                            track_id: tid,
+                            sample: Some(Arc::clone(&loaded)),
+                        });
+                        self.engine.send(AudioCommand::PreviewOneShot {
+                            sample: Some(loaded),
+                            drum: BuiltinDrum::Kick,
+                        });
+                        self.status_text = format!(
+                            "Replaced track '{}' with sample: {}",
+                            tname,
+                            path.file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.status_text = format!("Sample load error: {e}");
+                }
+            },
+            BrowserDragPayload::BuiltinDrum(drum) => {
+                if let Some(track) = self.project.tracks.get_mut(track_idx) {
+                    let tid = track.id;
+                    self.open_vst_editors.remove(&tid);
+                    self.vst_editor_handles.remove(&tid);
+                    track.name = drum.label().to_string();
+                    let mut sp = match &track.instrument {
+                        InstrumentKind::Sampler(existing) => existing.clone(),
+                        _ => SamplerParams::drum(drum, None),
+                    };
+                    sp.builtin_drum = drum;
+                    sp.sample_path = None;
+                    track.instrument = InstrumentKind::Sampler(sp);
+                    self.sync_project();
+                    self.engine.send(AudioCommand::SetLoadedSample {
+                        track_id: tid,
+                        sample: None,
+                    });
+                    self.engine.send(AudioCommand::PreviewOneShot {
+                        sample: None,
+                        drum,
+                    });
+                    self.status_text = format!("Replaced track with built-in drum: {}", drum.label());
+                }
+            }
+            BrowserDragPayload::SynthPreset(preset) => {
+                if let Some(track) = self.project.tracks.get_mut(track_idx) {
+                    let tid = track.id;
+                    self.open_vst_editors.remove(&tid);
+                    self.vst_editor_handles.remove(&tid);
+                    let pname = preset.preset_name.clone();
+                    let tname = track.name.clone();
+                    track.instrument = InstrumentKind::PrismSynth(preset);
+                    self.sync_project();
+                    self.status_text = format!("Applied PrismSynth preset '{pname}' to '{tname}'");
+                }
+            }
+        }
+    }
+
+    fn add_track_with_browser_payload(&mut self, payload: BrowserDragPayload) {
+        let is_drum = !matches!(payload, BrowserDragPayload::SynthPreset(_));
+        self.add_track(is_drum);
+        let idx = self.active_track_idx;
+        self.apply_browser_payload_to_track(idx, payload);
+    }
+
+    fn reveal_in_explorer(&mut self, path: &std::path::Path) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
+        }
+        self.status_text = format!("Opened location: {}", path.display());
     }
 
     fn add_vst_track(&mut self) {
@@ -1378,7 +1497,7 @@ impl PrismApp {
                                         drum: BuiltinDrum::Kick,
                                     });
                                     self.status_text = format!(
-                                        "Previewing: {} (double-click or '+' to load into a track)",
+                                        "Previewing: {} (drag onto any track to replace)",
                                         path.file_name()
                                             .map(|s| s.to_string_lossy().to_string())
                                             .unwrap_or_default()
@@ -1388,113 +1507,58 @@ impl PrismApp {
                                     self.status_text = format!("Preview failed: {e}");
                                 }
                             },
-                            BrowserAction::LoadSampleToTrack(path) => match load_sample_file(&path) {
-                                Ok(loaded) => {
-                                    self.ensure_valid_selection();
-                                    let is_sampler = self
-                                        .project
-                                        .tracks
-                                        .get(self.active_track_idx)
-                                        .is_some_and(|t| {
-                                            matches!(t.instrument, InstrumentKind::Sampler(_))
-                                        });
-                                    if !is_sampler {
-                                        self.add_track(true);
-                                    }
-                                    if let Some(track) =
-                                        self.project.tracks.get_mut(self.active_track_idx)
-                                    {
-                                        let tid = track.id;
-                                        if let Some(stem) =
-                                            path.file_stem().and_then(|s| s.to_str())
-                                        {
-                                            track.name = stem.to_string();
-                                        }
-                                        if let InstrumentKind::Sampler(sp) = &mut track.instrument {
-                                            sp.sample_path = Some(loaded.path.clone());
-                                        }
-                                        self.engine.send(AudioCommand::SetLoadedSample {
-                                            track_id: tid,
-                                            sample: Some(Arc::clone(&loaded)),
-                                        });
-                                        self.engine.send(AudioCommand::PreviewOneShot {
-                                            sample: Some(loaded),
-                                            drum: BuiltinDrum::Kick,
-                                        });
-                                        self.sync_project();
-                                        self.status_text =
-                                            format!("Loaded sample into track: {}", path.display());
-                                    }
-                                }
-                                Err(e) => {
-                                    self.status_text = format!("Sample load error: {e}");
-                                }
-                            },
+                            BrowserAction::ReplaceActiveWithSample(path) => {
+                                self.ensure_valid_selection();
+                                let idx = self.active_track_idx;
+                                self.apply_browser_payload_to_track(
+                                    idx,
+                                    BrowserDragPayload::Sample(path),
+                                );
+                            }
+                            BrowserAction::AddSampleAsNewTrack(path) => {
+                                self.add_track_with_browser_payload(BrowserDragPayload::Sample(path));
+                            }
                             BrowserAction::PreviewBuiltinDrum(drum) => {
                                 self.engine.send(AudioCommand::PreviewOneShot {
                                     sample: None,
                                     drum,
                                 });
                                 self.status_text = format!(
-                                    "Previewing built-in drum: {} (double-click or '+' to load)",
+                                    "Previewing built-in drum: {} (drag onto any track to replace)",
                                     drum.label()
                                 );
                             }
-                            BrowserAction::LoadBuiltinDrumToTrack(drum) => {
+                            BrowserAction::ReplaceActiveWithDrum(drum) => {
                                 self.ensure_valid_selection();
-                                let is_sampler = self
-                                    .project
-                                    .tracks
-                                    .get(self.active_track_idx)
-                                    .is_some_and(|t| {
-                                        matches!(t.instrument, InstrumentKind::Sampler(_))
-                                    });
-                                if !is_sampler {
-                                    self.add_track(true);
-                                }
-                                if let Some(track) =
-                                    self.project.tracks.get_mut(self.active_track_idx)
-                                {
-                                    let tid = track.id;
-                                    track.name = drum.label().to_string();
-                                    if let InstrumentKind::Sampler(sp) = &mut track.instrument {
-                                        sp.builtin_drum = drum;
-                                        sp.sample_path = None;
-                                    }
-                                    self.engine.send(AudioCommand::SetLoadedSample {
-                                        track_id: tid,
-                                        sample: None,
-                                    });
-                                    self.engine.send(AudioCommand::PreviewOneShot {
-                                        sample: None,
-                                        drum,
-                                    });
-                                    self.sync_project();
-                                    self.status_text =
-                                        format!("Loaded built-in drum: {}", drum.label());
-                                }
+                                let idx = self.active_track_idx;
+                                self.apply_browser_payload_to_track(
+                                    idx,
+                                    BrowserDragPayload::BuiltinDrum(drum),
+                                );
                             }
-                            BrowserAction::ApplySynthPreset(preset) => {
+                            BrowserAction::AddDrumAsNewTrack(drum) => {
+                                self.add_track_with_browser_payload(
+                                    BrowserDragPayload::BuiltinDrum(drum),
+                                );
+                            }
+                            BrowserAction::ApplySynthPresetToActive(preset) => {
                                 self.ensure_valid_selection();
-                                let is_synth = self
-                                    .project
-                                    .tracks
-                                    .get(self.active_track_idx)
-                                    .is_some_and(|t| {
-                                        matches!(t.instrument, InstrumentKind::PrismSynth(_))
-                                    });
-                                if !is_synth {
-                                    self.add_track(false);
-                                }
-                                if let Some(track) =
-                                    self.project.tracks.get_mut(self.active_track_idx)
-                                {
-                                    let pname = preset.preset_name.clone();
-                                    track.instrument = InstrumentKind::PrismSynth(preset);
-                                    self.sync_project();
-                                    self.status_text =
-                                        format!("Applied PrismSynth preset '{pname}'");
-                                }
+                                let idx = self.active_track_idx;
+                                self.apply_browser_payload_to_track(
+                                    idx,
+                                    BrowserDragPayload::SynthPreset(preset),
+                                );
+                            }
+                            BrowserAction::AddSynthPresetAsNewTrack(preset) => {
+                                self.add_track_with_browser_payload(
+                                    BrowserDragPayload::SynthPreset(preset),
+                                );
+                            }
+                            BrowserAction::StartDrag(payload) => {
+                                self.dragging_browser = Some(payload);
+                            }
+                            BrowserAction::RevealInExplorer(path) => {
+                                self.reveal_in_explorer(&path);
                             }
                             BrowserAction::AddCustomFolder(dir) => {
                                 if !self.config.browser_folders.contains(&dir) {
@@ -1544,6 +1608,11 @@ impl PrismApp {
                 let mut finish_rename = false;
                 let mut cancel_rename = false;
                 let mut dirty = false;
+                let mut drop_target_track: Option<usize> = None;
+
+                let is_dragging_browser = self.dragging_browser.is_some();
+                let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                let tracks_panel_rect = ui.max_rect();
 
                 let card_w = (ui.available_width() - 12.0).max(210.0);
                 let inner_w = (card_w - 16.0).max(190.0);
@@ -1552,11 +1621,6 @@ impl PrismApp {
                     for (idx, track) in self.project.tracks.iter_mut().enumerate() {
                         let tid = track.id;
                         let selected = idx == self.active_track_idx;
-                        let frame_bg = if selected {
-                            Color32::from_rgb(46, 53, 68)
-                        } else {
-                            Color32::from_rgb(33, 36, 43)
-                        };
                         let border_col = Color32::from_rgb(track.color[0], track.color[1], track.color[2]);
                         let is_vst = matches!(track.instrument, InstrumentKind::VstPlugin(_));
                         let is_synth = matches!(track.instrument, InstrumentKind::PrismSynth(_));
@@ -1570,7 +1634,19 @@ impl PrismApp {
                         let inst_badge = match &track.instrument {
                             InstrumentKind::VstPlugin(v) => v.plugin_name.clone(),
                             InstrumentKind::PrismSynth(p) => p.preset_name.clone(),
-                            InstrumentKind::Sampler(_) => "Sampler".into(),
+                            InstrumentKind::Sampler(s) => s
+                                .sample_path
+                                .as_deref()
+                                .and_then(|p| std::path::Path::new(p).file_name())
+                                .map(|f| f.to_string_lossy().to_string())
+                                .unwrap_or_else(|| s.builtin_drum.label().to_string()),
+                        };
+
+                        let mut inner_ctrl_used = false;
+                        let frame_bg = if selected {
+                            Color32::from_rgb(46, 53, 68)
+                        } else {
+                            Color32::from_rgb(33, 36, 43)
                         };
 
                         let frame_resp = egui::Frame::NONE
@@ -1585,12 +1661,13 @@ impl PrismApp {
                                 ui.set_min_width(inner_w);
                                 ui.set_max_width(inner_w);
 
-                                // Row 1: Color indicator + Track name (click anywhere to select; right-click or F2 to rename!)
+                                // Row 1: Color indicator + Track name + GUI / M / S / × buttons
                                 ui.horizontal(|ui| {
                                     let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 16.0), egui::Sense::hover());
                                     ui.painter().rect_filled(dot, 2.0, border_col);
 
                                     if self.renaming_track_id == Some(tid) {
+                                        inner_ctrl_used = true;
                                         let te = ui.add(
                                             egui::TextEdit::singleline(&mut self.rename_buf)
                                                 .desired_width((inner_w - 108.0).max(90.0)),
@@ -1630,6 +1707,7 @@ impl PrismApp {
                                             .inner;
                                         if name_resp.clicked() {
                                             track_to_select = Some(idx);
+                                            inner_ctrl_used = true;
                                         }
                                         name_resp.context_menu(|ui| {
                                             if ui.button("Rename Track...  (F2)").clicked() {
@@ -1640,31 +1718,55 @@ impl PrismApp {
                                                 track_to_open_gui = Some(tid);
                                                 ui.close_menu();
                                             }
+                                            if is_synth && ui.button("Open PrismSynth Popup").clicked() {
+                                                track_to_open_synth_popup = Some(tid);
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Delete Track").clicked() {
+                                                track_to_delete = Some(idx);
+                                                ui.close_menu();
+                                            }
                                         });
                                     }
 
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("×").on_hover_text("Delete track").clicked() {
+                                        let del_r = ui.small_button("×").on_hover_text("Delete track");
+                                        if del_r.hovered() || del_r.clicked() {
+                                            inner_ctrl_used = true;
+                                        }
+                                        if del_r.clicked() {
                                             track_to_delete = Some(idx);
                                         }
+
                                         let solo_btn = egui::Button::new("S").fill(if track.solo {
                                             Color32::from_rgb(215, 165, 45)
                                         } else {
                                             Color32::from_rgb(48, 52, 62)
                                         });
-                                        if ui.add(solo_btn).clicked() {
+                                        let solo_r = ui.add(solo_btn).on_hover_text("Solo track");
+                                        if solo_r.hovered() || solo_r.clicked() {
+                                            inner_ctrl_used = true;
+                                        }
+                                        if solo_r.clicked() {
                                             track.solo = !track.solo;
                                             dirty = true;
                                         }
+
                                         let mute_btn = egui::Button::new("M").fill(if track.mute {
                                             Color32::from_rgb(195, 58, 58)
                                         } else {
                                             Color32::from_rgb(48, 52, 62)
                                         });
-                                        if ui.add(mute_btn).clicked() {
+                                        let mute_r = ui.add(mute_btn).on_hover_text("Mute track");
+                                        if mute_r.hovered() || mute_r.clicked() {
+                                            inner_ctrl_used = true;
+                                        }
+                                        if mute_r.clicked() {
                                             track.mute = !track.mute;
                                             dirty = true;
                                         }
+
                                         if is_vst {
                                             let gui_btn = egui::Button::new(
                                                 egui::RichText::new("GUI").small().strong(),
@@ -1676,11 +1778,13 @@ impl PrismApp {
                                             } else {
                                                 Color32::from_rgb(45, 48, 56)
                                             });
-                                            if ui
+                                            let gui_r = ui
                                                 .add_enabled(editor_ready, gui_btn)
-                                                .on_hover_text("Open native VST plugin window")
-                                                .clicked()
-                                            {
+                                                .on_hover_text("Open native VST plugin window");
+                                            if gui_r.hovered() || gui_r.clicked() {
+                                                inner_ctrl_used = true;
+                                            }
+                                            if gui_r.clicked() {
                                                 track_to_select = Some(idx);
                                                 track_to_open_gui = Some(tid);
                                             }
@@ -1693,11 +1797,13 @@ impl PrismApp {
                                             } else {
                                                 Color32::from_rgb(84, 46, 58)
                                             });
-                                            if ui
+                                            let gui_r = ui
                                                 .add(gui_btn)
-                                                .on_hover_text("Open floating PrismSynth knob & lever GUI")
-                                                .clicked()
-                                            {
+                                                .on_hover_text("Open floating PrismSynth knob & lever GUI");
+                                            if gui_r.hovered() || gui_r.clicked() {
+                                                inner_ctrl_used = true;
+                                            }
+                                            if gui_r.clicked() {
                                                 track_to_select = Some(idx);
                                                 track_to_open_synth_popup = Some(tid);
                                             }
@@ -1707,58 +1813,126 @@ impl PrismApp {
 
                                 ui.add_space(3.0);
 
-                                // Row 2: Instrument badge + Vol & Pan controls with room to breathe
+                                // Row 2: Instrument badge + Vol & Pan controls
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&inst_badge)
-                                            .size(10.5)
-                                            .color(Color32::from_gray(145)),
+                                    let badge_r = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&inst_badge)
+                                                .size(10.5)
+                                                .color(Color32::from_gray(145)),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
                                     );
+                                    if badge_r.clicked() {
+                                        track_to_select = Some(idx);
+                                        inner_ctrl_used = true;
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        dirty |= ui
-                                            .add(
-                                                egui::DragValue::new(&mut track.pan)
-                                                    .speed(0.02)
-                                                    .range(-1.0..=1.0)
-                                                    .fixed_decimals(2),
-                                            )
-                                            .changed();
+                                        let pan_r = ui.add(
+                                            egui::DragValue::new(&mut track.pan)
+                                                .speed(0.02)
+                                                .range(-1.0..=1.0)
+                                                .fixed_decimals(2),
+                                        );
+                                        if pan_r.hovered() || pan_r.dragged() || pan_r.changed() {
+                                            inner_ctrl_used = true;
+                                        }
+                                        dirty |= pan_r.changed();
                                         ui.label(egui::RichText::new("Pan").small().color(Color32::from_gray(155)));
                                         ui.spacing_mut().slider_width = 56.0;
-                                        dirty |= ui
-                                            .add(
-                                                egui::Slider::new(&mut track.volume, 0.0..=1.3)
-                                                    .show_value(false),
-                                            )
-                                            .changed();
+                                        let vol_r = ui.add(
+                                            egui::Slider::new(&mut track.volume, 0.0..=1.3)
+                                                .show_value(false),
+                                        );
+                                        if vol_r.hovered() || vol_r.dragged() || vol_r.changed() {
+                                            inner_ctrl_used = true;
+                                        }
+                                        dirty |= vol_r.changed();
                                         ui.label(egui::RichText::new("Vol").small().color(Color32::from_gray(155)));
                                     });
                                 });
                             });
 
-                        // Allow clicking anywhere on the card background to select the track cleanly
-                        let card_click = ui.interact(
-                            frame_resp.response.rect,
-                            ui.id().with(("track_card_bg", tid)),
-                            egui::Sense::click(),
-                        );
-                        if card_click.clicked() {
+                        let card_rect = frame_resp.response.rect;
+
+                        // Select track when clicking empty card background WITHOUT blocking M/S/X/GUI/Vol/Pan!
+                        if !inner_ctrl_used
+                            && !is_dragging_browser
+                            && pointer_pos.is_some_and(|p| card_rect.contains(p))
+                            && ui.input(|i| i.pointer.primary_clicked())
+                        {
                             track_to_select = Some(idx);
                         }
-                        card_click.context_menu(|ui| {
-                            if ui.button("Rename Track...  (F2)").clicked() {
-                                start_rename = Some((tid, track.name.clone()));
-                                ui.close_menu();
-                            }
-                            if is_vst && editor_ready && ui.button("Open Native Plugin GUI").clicked() {
-                                track_to_open_gui = Some(tid);
-                                ui.close_menu();
-                            }
-                        });
+
+                        // Highlight drop target when dragging a sample / drum / preset from Browser!
+                        if is_dragging_browser && pointer_pos.is_some_and(|p| card_rect.contains(p)) {
+                            drop_target_track = Some(idx);
+                            let p = ui.painter();
+                            p.rect_filled(
+                                card_rect,
+                                5.0,
+                                Color32::from_rgba_unmultiplied(70, 195, 255, 36),
+                            );
+                            p.rect_stroke(
+                                card_rect,
+                                5.0,
+                                egui::Stroke::new(2.0_f32, Color32::from_rgb(95, 220, 255)),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                card_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Drop to replace track",
+                                egui::FontId::proportional(11.5),
+                                Color32::WHITE,
+                            );
+                        }
 
                         ui.add_space(5.0);
                     }
                 });
+
+                // Handle Browser drag-and-drop release onto a track card (or empty space below tracks)
+                if let Some(payload) = self.dragging_browser.clone() {
+                    let primary_down = ui.input(|i| i.pointer.primary_down());
+                    let primary_released = ui.input(|i| i.pointer.primary_released());
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+                    if primary_released {
+                        if let Some(target_idx) = drop_target_track {
+                            self.apply_browser_payload_to_track(target_idx, payload);
+                        } else if pointer_pos.is_some_and(|p| tracks_panel_rect.contains(p)) {
+                            self.add_track_with_browser_payload(payload);
+                        }
+                        self.dragging_browser = None;
+                    } else if !primary_down || esc {
+                        self.dragging_browser = None;
+                    } else if let Some(pos) = pointer_pos {
+                        let tip = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Tooltip,
+                            egui::Id::new("browser_drag_ghost"),
+                        ));
+                        let label = format!("Drop: {}", payload.display_label());
+                        let galley = tip.layout_no_wrap(
+                            label,
+                            egui::FontId::proportional(12.0),
+                            Color32::WHITE,
+                        );
+                        let pill = Rect::from_min_size(
+                            pos + Vec2::new(14.0, 12.0),
+                            galley.size() + Vec2::new(14.0, 8.0),
+                        );
+                        tip.rect_filled(pill, 4.0, Color32::from_rgb(36, 48, 66));
+                        tip.rect_stroke(
+                            pill,
+                            4.0,
+                            egui::Stroke::new(1.2_f32, Color32::from_rgb(95, 215, 255)),
+                            egui::StrokeKind::Inside,
+                        );
+                        tip.galley(pill.min + Vec2::new(7.0, 4.0), galley, Color32::WHITE);
+                    }
+                }
 
                 if finish_rename || cancel_rename {
                     self.renaming_track_id = None;

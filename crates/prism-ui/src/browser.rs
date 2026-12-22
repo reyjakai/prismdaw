@@ -1,5 +1,5 @@
 use crate::user_data::{default_project_roots, default_sample_roots};
-use egui::{self, Color32};
+use egui::{self, Color32, Sense};
 use prism_core::{BuiltinDrum, PrismSynthParams};
 use std::path::{Path, PathBuf};
 
@@ -28,20 +28,47 @@ pub struct BrowserRoot {
     pub nodes: Vec<BrowserNode>,
 }
 
+/// Payload carried when dragging an item from the FL-style Browser onto a track card!
+#[derive(Debug, Clone)]
+pub enum BrowserDragPayload {
+    Sample(PathBuf),
+    BuiltinDrum(BuiltinDrum),
+    SynthPreset(PrismSynthParams),
+}
+
+impl BrowserDragPayload {
+    pub fn display_label(&self) -> String {
+        match self {
+            BrowserDragPayload::Sample(p) => p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Sample".into()),
+            BrowserDragPayload::BuiltinDrum(d) => d.label().to_string(),
+            BrowserDragPayload::SynthPreset(pr) => pr.preset_name.clone(),
+        }
+    }
+}
+
 pub enum BrowserAction {
     LoadExample(&'static str),
     OpenProjectFile(PathBuf),
     PreviewSample(PathBuf),
-    LoadSampleToTrack(PathBuf),
+    ReplaceActiveWithSample(PathBuf),
+    AddSampleAsNewTrack(PathBuf),
     PreviewBuiltinDrum(BuiltinDrum),
-    LoadBuiltinDrumToTrack(BuiltinDrum),
-    ApplySynthPreset(PrismSynthParams),
+    ReplaceActiveWithDrum(BuiltinDrum),
+    AddDrumAsNewTrack(BuiltinDrum),
+    ApplySynthPresetToActive(PrismSynthParams),
+    AddSynthPresetAsNewTrack(PrismSynthParams),
+    StartDrag(BrowserDragPayload),
+    RevealInExplorer(PathBuf),
     AddCustomFolder(PathBuf),
     RemoveCustomFolder(PathBuf),
 }
 
 pub struct BrowserState {
     pub search: String,
+    pub selected_key: Option<String>,
     pub project_roots: Vec<BrowserRoot>,
     pub sample_roots: Vec<BrowserRoot>,
     pub custom_roots: Vec<BrowserRoot>,
@@ -51,6 +78,7 @@ impl BrowserState {
     pub fn new(custom_folders: &[PathBuf]) -> Self {
         let mut st = Self {
             search: String::new(),
+            selected_key: None,
             project_roots: Vec::new(),
             sample_roots: Vec::new(),
             custom_roots: Vec::new(),
@@ -64,11 +92,7 @@ impl BrowserState {
             .into_iter()
             .map(|(label, path)| {
                 let nodes = scan_folder(&path, 0, 3, true, false);
-                BrowserRoot {
-                    label,
-                    path,
-                    nodes,
-                }
+                BrowserRoot { label, path, nodes }
             })
             .filter(|r| !r.nodes.is_empty())
             .collect();
@@ -77,11 +101,7 @@ impl BrowserState {
             .into_iter()
             .map(|(label, path)| {
                 let nodes = scan_folder(&path, 0, 3, false, true);
-                BrowserRoot {
-                    label,
-                    path,
-                    nodes,
-                }
+                BrowserRoot { label, path, nodes }
             })
             .filter(|r| !r.nodes.is_empty())
             .collect();
@@ -95,11 +115,7 @@ impl BrowserState {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.display().to_string());
                 let nodes = scan_folder(path, 0, 3, true, true);
-                BrowserRoot {
-                    label,
-                    path: path.clone(),
-                    nodes,
-                }
+                BrowserRoot { label, path: path.clone(), nodes }
             })
             .collect();
     }
@@ -111,7 +127,7 @@ impl BrowserState {
     ) -> Vec<BrowserAction> {
         let mut actions = Vec::new();
 
-        // Header bar: BROWSER + Add Folder + Refresh
+        // Header bar: BROWSER + Add Folder
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("BROWSER")
@@ -150,7 +166,7 @@ impl BrowserState {
             .id_salt("fl_browser_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 1. Example Songs (built-in)
+                // 1. Example Songs (double-click or right-click -> Load so single-click never wipes work!)
                 let examples = [
                     ("Cyberspace (DP3Softworks)", "cyberspace"),
                     ("Default Starter Beat", "starter"),
@@ -168,16 +184,27 @@ impl BrowserState {
                     .default_open(true)
                     .show(ui, |ui| {
                         for &&(label, key) in &matching_ex {
-                            let resp = ui.selectable_label(false, label);
+                            let sel_id = format!("ex:{key}");
+                            let is_sel = self.selected_key.as_deref() == Some(sel_id.as_str());
+                            let resp = ui.selectable_label(is_sel, label);
                             if resp.clicked() {
+                                self.selected_key = Some(sel_id);
+                            }
+                            if resp.double_clicked() {
                                 actions.push(BrowserAction::LoadExample(key));
                             }
-                            resp.on_hover_text("Click to load example project");
+                            resp.context_menu(|ui| {
+                                if ui.button("Load Example Song").clicked() {
+                                    actions.push(BrowserAction::LoadExample(key));
+                                    ui.close_menu();
+                                }
+                            });
+                            resp.on_hover_text("Double-click or Right-click → Load Example Song");
                         }
                     });
                 }
 
-                // 2. Built-in Drum Synth Voices (click = audition, double-click/+ = load/add track)
+                // 2. Built-in Drum Synth Voices (click = audition, drag onto any track to replace, right-click menu)
                 let matching_drums: Vec<BuiltinDrum> = BuiltinDrum::all()
                     .iter()
                     .copied()
@@ -192,24 +219,54 @@ impl BrowserState {
                     .default_open(true)
                     .show(ui, |ui| {
                         for drum in matching_drums {
+                            let sel_id = format!("drum:{}", drum.label());
+                            let is_sel = self.selected_key.as_deref() == Some(sel_id.as_str());
                             ui.horizontal(|ui| {
-                                let resp = ui.selectable_label(false, drum.label());
+                                let resp = ui.add(
+                                    egui::Button::new(drum.label())
+                                        .frame(false)
+                                        .selected(is_sel)
+                                        .sense(Sense::click_and_drag()),
+                                );
                                 if resp.clicked() {
+                                    self.selected_key = Some(sel_id);
                                     actions.push(BrowserAction::PreviewBuiltinDrum(drum));
                                 }
-                                if resp.double_clicked() {
-                                    actions.push(BrowserAction::LoadBuiltinDrumToTrack(drum));
+                                if resp.drag_started() {
+                                    actions.push(BrowserAction::PreviewBuiltinDrum(drum));
+                                    actions.push(BrowserAction::StartDrag(
+                                        BrowserDragPayload::BuiltinDrum(drum),
+                                    ));
                                 }
-                                resp.on_hover_text("Click to audition • Double-click or '+' to load");
+                                if resp.double_clicked() {
+                                    actions.push(BrowserAction::ReplaceActiveWithDrum(drum));
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Preview").clicked() {
+                                        actions.push(BrowserAction::PreviewBuiltinDrum(drum));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Replace Active Track").clicked() {
+                                        actions.push(BrowserAction::ReplaceActiveWithDrum(drum));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Add as New Drum Track").clicked() {
+                                        actions.push(BrowserAction::AddDrumAsNewTrack(drum));
+                                        ui.close_menu();
+                                    }
+                                });
+                                resp.on_hover_text(
+                                    "Click to preview • Drag onto any track to replace • Right-click for options",
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
                                             .small_button("+")
-                                            .on_hover_text("Assign to active Sampler or add Drum track")
+                                            .on_hover_text("Add as new Drum track")
                                             .clicked()
                                         {
-                                            actions.push(BrowserAction::LoadBuiltinDrumToTrack(drum));
+                                            actions.push(BrowserAction::AddDrumAsNewTrack(drum));
                                         }
                                     },
                                 );
@@ -218,7 +275,7 @@ impl BrowserState {
                     });
                 }
 
-                // 3. PrismSynth Presets (Built-in + User Saved)
+                // 3. PrismSynth Presets (Built-in + User Saved — drag onto track, double-click, or right-click)
                 let builtins = PrismSynthParams::presets();
                 let matching_builtin: Vec<_> = builtins
                     .iter()
@@ -237,6 +294,51 @@ impl BrowserState {
                     )
                     .default_open(searching || !matching_user.is_empty())
                     .show(ui, |ui| {
+                        let render_preset_row =
+                            |ui: &mut egui::Ui,
+                             pr: &PrismSynthParams,
+                             selected_key: &mut Option<String>,
+                             actions: &mut Vec<BrowserAction>| {
+                                let sel_id = format!("preset:{}", pr.preset_name);
+                                let is_sel = selected_key.as_deref() == Some(sel_id.as_str());
+                                let resp = ui.add(
+                                    egui::Button::new(&pr.preset_name)
+                                        .frame(false)
+                                        .selected(is_sel)
+                                        .sense(Sense::click_and_drag()),
+                                );
+                                if resp.clicked() {
+                                    *selected_key = Some(sel_id);
+                                }
+                                if resp.drag_started() {
+                                    actions.push(BrowserAction::StartDrag(
+                                        BrowserDragPayload::SynthPreset(pr.clone()),
+                                    ));
+                                }
+                                if resp.double_clicked() {
+                                    actions.push(BrowserAction::ApplySynthPresetToActive(
+                                        pr.clone(),
+                                    ));
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Apply to Active Track").clicked() {
+                                        actions.push(BrowserAction::ApplySynthPresetToActive(
+                                            pr.clone(),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Add as New Synth Track").clicked() {
+                                        actions.push(BrowserAction::AddSynthPresetAsNewTrack(
+                                            pr.clone(),
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                });
+                                resp.on_hover_text(
+                                    "Drag onto any track to replace • Double-click or Right-click to load",
+                                );
+                            };
+
                         if !matching_user.is_empty() {
                             ui.label(
                                 egui::RichText::new("User Presets")
@@ -245,11 +347,7 @@ impl BrowserState {
                                     .color(Color32::from_rgb(130, 232, 165)),
                             );
                             for pr in matching_user {
-                                let resp = ui.selectable_label(false, &pr.preset_name);
-                                if resp.clicked() {
-                                    actions.push(BrowserAction::ApplySynthPreset(pr.clone()));
-                                }
-                                resp.on_hover_text("Click to apply to active Synth (or add Synth track)");
+                                render_preset_row(ui, pr, &mut self.selected_key, &mut actions);
                             }
                             ui.add_space(3.0);
                         }
@@ -261,11 +359,7 @@ impl BrowserState {
                                     .color(Color32::from_gray(165)),
                             );
                             for pr in matching_builtin {
-                                let resp = ui.selectable_label(false, &pr.preset_name);
-                                if resp.clicked() {
-                                    actions.push(BrowserAction::ApplySynthPreset(pr.clone()));
-                                }
-                                resp.on_hover_text("Click to apply to active Synth (or add Synth track)");
+                                render_preset_row(ui, pr, &mut self.selected_key, &mut actions);
                             }
                         }
                     });
@@ -286,7 +380,13 @@ impl BrowserState {
                                     .id_salt(("proj_root", &root.path))
                                     .default_open(searching)
                                     .show(ui, |ui| {
-                                        render_nodes(ui, &root.nodes, &query, &mut actions);
+                                        render_nodes(
+                                            ui,
+                                            &root.nodes,
+                                            &query,
+                                            &mut self.selected_key,
+                                            &mut actions,
+                                        );
                                     });
                             }
                         }
@@ -303,9 +403,11 @@ impl BrowserState {
                 .show(ui, |ui| {
                     if self.sample_roots.is_empty() && self.custom_roots.is_empty() {
                         ui.label(
-                            egui::RichText::new("Click '+ Folder' above to pin your samples or Lyria drum kits.")
-                                .small()
-                                .color(Color32::from_gray(150)),
+                            egui::RichText::new(
+                                "Click '+ Folder' above to pin your samples or Lyria drum kits.",
+                            )
+                            .small()
+                            .color(Color32::from_gray(150)),
                         );
                     }
                     for root in &self.custom_roots {
@@ -315,7 +417,13 @@ impl BrowserState {
                                     .id_salt(("custom_root", &root.path))
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        render_nodes(ui, &root.nodes, &query, &mut actions);
+                                        render_nodes(
+                                            ui,
+                                            &root.nodes,
+                                            &query,
+                                            &mut self.selected_key,
+                                            &mut actions,
+                                        );
                                     });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::TOP),
@@ -340,7 +448,13 @@ impl BrowserState {
                                 .id_salt(("sample_root", &root.path))
                                 .default_open(searching)
                                 .show(ui, |ui| {
-                                    render_nodes(ui, &root.nodes, &query, &mut actions);
+                                    render_nodes(
+                                        ui,
+                                        &root.nodes,
+                                        &query,
+                                        &mut self.selected_key,
+                                        &mut actions,
+                                    );
                                 });
                         }
                     }
@@ -376,13 +490,16 @@ fn render_nodes(
     ui: &mut egui::Ui,
     nodes: &[BrowserNode],
     query: &str,
+    selected_key: &mut Option<String>,
     actions: &mut Vec<BrowserAction>,
 ) {
     let searching = !query.is_empty();
     for node in nodes {
         match node {
             BrowserNode::Dir { name, children } => {
-                if searching && !name.to_lowercase().contains(query) && !nodes_match(children, query)
+                if searching
+                    && !name.to_lowercase().contains(query)
+                    && !nodes_match(children, query)
                 {
                     continue;
                 }
@@ -396,38 +513,89 @@ fn render_nodes(
                 )
                 .default_open(searching)
                 .show(ui, |ui| {
-                    render_nodes(ui, children, child_query, actions);
+                    render_nodes(ui, children, child_query, selected_key, actions);
                 });
             }
             BrowserNode::File { name, path, kind } => {
                 if searching && !name.to_lowercase().contains(query) {
                     continue;
                 }
+                let sel_id = format!("file:{}", path.display());
+                let is_sel = selected_key.as_deref() == Some(sel_id.as_str());
                 match kind {
                     BrowserFileKind::Project => {
                         let resp = ui.selectable_label(
-                            false,
+                            is_sel,
                             egui::RichText::new(name).color(Color32::from_rgb(170, 232, 198)),
                         );
                         if resp.clicked() {
+                            *selected_key = Some(sel_id);
+                        }
+                        if resp.double_clicked() {
                             actions.push(BrowserAction::OpenProjectFile(path.clone()));
                         }
-                        resp.on_hover_text(format!("Click to open/import\n{}", path.display()));
+                        resp.context_menu(|ui| {
+                            if ui.button("Load / Import Project").clicked() {
+                                actions.push(BrowserAction::OpenProjectFile(path.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button("Reveal in File Explorer").clicked() {
+                                actions.push(BrowserAction::RevealInExplorer(path.clone()));
+                                ui.close_menu();
+                            }
+                        });
+                        resp.on_hover_text(format!(
+                            "Double-click or Right-click → Load\n{}",
+                            path.display()
+                        ));
                     }
                     BrowserFileKind::Audio => {
                         ui.horizontal(|ui| {
-                            let resp = ui.selectable_label(
-                                false,
-                                egui::RichText::new(name).color(Color32::from_rgb(235, 224, 185)),
+                            let resp = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(name)
+                                        .color(Color32::from_rgb(235, 224, 185)),
+                                )
+                                .frame(false)
+                                .selected(is_sel)
+                                .sense(Sense::click_and_drag()),
                             );
                             if resp.clicked() {
+                                *selected_key = Some(sel_id);
                                 actions.push(BrowserAction::PreviewSample(path.clone()));
                             }
-                            if resp.double_clicked() {
-                                actions.push(BrowserAction::LoadSampleToTrack(path.clone()));
+                            if resp.drag_started() {
+                                actions.push(BrowserAction::PreviewSample(path.clone()));
+                                actions.push(BrowserAction::StartDrag(
+                                    BrowserDragPayload::Sample(path.clone()),
+                                ));
                             }
+                            if resp.double_clicked() {
+                                actions.push(BrowserAction::ReplaceActiveWithSample(path.clone()));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Preview Sample").clicked() {
+                                    actions.push(BrowserAction::PreviewSample(path.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Replace Active Track").clicked() {
+                                    actions.push(BrowserAction::ReplaceActiveWithSample(
+                                        path.clone(),
+                                    ));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Add as New Sampler Track").clicked() {
+                                    actions.push(BrowserAction::AddSampleAsNewTrack(path.clone()));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Reveal in File Explorer").clicked() {
+                                    actions.push(BrowserAction::RevealInExplorer(path.clone()));
+                                    ui.close_menu();
+                                }
+                            });
                             resp.on_hover_text(format!(
-                                "Click to preview • Double-click or '+' to load\n{}",
+                                "Click to preview • Drag onto any track to replace • Right-click for options\n{}",
                                 path.display()
                             ));
                             ui.with_layout(
@@ -435,10 +603,12 @@ fn render_nodes(
                                 |ui| {
                                     if ui
                                         .small_button("+")
-                                        .on_hover_text("Load sample into active Sampler or new Drum track")
+                                        .on_hover_text("Add as new Sampler track")
                                         .clicked()
                                     {
-                                        actions.push(BrowserAction::LoadSampleToTrack(path.clone()));
+                                        actions.push(BrowserAction::AddSampleAsNewTrack(
+                                            path.clone(),
+                                        ));
                                     }
                                 },
                             );
