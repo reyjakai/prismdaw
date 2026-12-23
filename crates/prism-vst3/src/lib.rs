@@ -11,7 +11,7 @@ pub use amp_model::{
     AmpModelParams, NeuralAmpProcessor, OdinAmpPresetInfo, parse_odin_amp_info,
     patch_vc2_xml_param, train_amp_model_from_pair,
 };
-pub use editor::{NativeVstEditorWindow, VstEditorHandle};
+pub use editor::{NativeVstEditorWindow, VstEditorHandle, pump_win32_messages};
 pub use fl_autosample::{
     FlNativeChannelInfo, FlpNativeScan, capture_flp_all_kits,
     capture_flp_native_channels_to_prismkits, find_fl64_exe, fl_native_kit_slug,

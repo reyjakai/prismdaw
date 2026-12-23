@@ -23,9 +23,9 @@ use prism_dsp::{
 use prism_vst3::{
     NativeVstEditorWindow, NativeVstPlugin, ScannedPlugin, VstEditorHandle, capture_flp_all_kits,
     kit::{CaptureConfig, capture_native_plugin_to_prismkit},
-    scan_system_vst3,
+    pump_win32_messages, scan_system_vst3,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +117,22 @@ struct VstLoadJob {
     total: usize,
 }
 
+enum VstHostCmd {
+    Load(VstLoadJob),
+    OpenEditor {
+        track_id: u64,
+        handle: VstEditorHandle,
+        title: String,
+    },
+    BringEditorToFront {
+        track_id: u64,
+    },
+    CloseEditor {
+        track_id: u64,
+    },
+    CloseAllEditors,
+}
+
 enum BgResult {
     VstLoaded {
         generation: u64,
@@ -125,6 +141,15 @@ enum BgResult {
         ordinal: usize,
         total: usize,
         backend: Result<VstBackendInstance, String>,
+    },
+    EditorOpened {
+        track_id: u64,
+        title: String,
+        result: Result<(), String>,
+    },
+    EditorClosed {
+        track_id: u64,
+        state_bytes: Option<Vec<u8>>,
     },
     KitCaptured {
         track_id: u64,
@@ -136,14 +161,16 @@ enum BgResult {
     },
 }
 
+/// Dedicated COM STA thread that BOTH loads VST3/VST2 plugins AND owns/pumps all native floating
+/// plugin GUI windows (`NativeVstEditorWindow`) on a real Win32 message loop!
+/// This keeps PrismDAW's main UI thread 100% non-blocking (never `(Not Responding)` when opening
+/// heavy JUCE/EastWest Opus or Kontakt 7 GUIs!) and guarantees perfect COM STA thread affinity.
 fn spawn_vst_loader_worker(
     bg_tx: Sender<BgResult>,
     load_gen: Arc<AtomicU64>,
-) -> Sender<VstLoadJob> {
-    let (job_tx, job_rx) = mpsc::channel::<VstLoadJob>();
+) -> Sender<VstHostCmd> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<VstHostCmd>();
     std::thread::spawn(move || {
-        // Initialize COM STA once on the dedicated VST loader thread (required by Kontakt 7,
-        // EastWest Opus, and JUCE VST3/VST2 plugins on Windows!).
         #[cfg(target_os = "windows")]
         {
             #[link(name = "ole32")]
@@ -156,23 +183,125 @@ fn spawn_vst_loader_worker(
             }
         }
 
-        while let Ok(job) = job_rx.recv() {
-            if job.generation != load_gen.load(Ordering::Relaxed) {
-                continue;
+        let mut open_editors: HashMap<u64, NativeVstEditorWindow> = HashMap::new();
+        let mut last_idle_poll = Instant::now();
+
+        loop {
+            pump_win32_messages();
+
+            // Drain commands non-blockingly when editors are open; wait briefly otherwise
+            let first_cmd = if open_editors.is_empty() {
+                match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                    Ok(c) => Some(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match cmd_rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            };
+
+            let mut batch = Vec::new();
+            if let Some(c) = first_cmd {
+                batch.push(c);
+                while let Ok(more) = cmd_rx.try_recv() {
+                    batch.push(more);
+                }
             }
-            let res = build_vst_backend(&job.vp, job.eff, job.sample_rate)
-                .map_err(|e| e.to_string());
-            let _ = bg_tx.send(BgResult::VstLoaded {
-                generation: job.generation,
-                track_id: job.track_id,
-                label: job.label,
-                ordinal: job.ordinal,
-                total: job.total,
-                backend: res,
-            });
+
+            for cmd in batch {
+                match cmd {
+                    VstHostCmd::Load(job) => {
+                        if job.generation != load_gen.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let res = build_vst_backend(&job.vp, job.eff, job.sample_rate)
+                            .map_err(|e| e.to_string());
+                        pump_win32_messages();
+                        let _ = bg_tx.send(BgResult::VstLoaded {
+                            generation: job.generation,
+                            track_id: job.track_id,
+                            label: job.label,
+                            ordinal: job.ordinal,
+                            total: job.total,
+                            backend: res,
+                        });
+                    }
+                    VstHostCmd::OpenEditor {
+                        track_id,
+                        handle,
+                        title,
+                    } => {
+                        if let Some(existing) = open_editors.get(&track_id) {
+                            existing.bring_to_front();
+                            let _ = bg_tx.send(BgResult::EditorOpened {
+                                track_id,
+                                title,
+                                result: Ok(()),
+                            });
+                        } else {
+                            match NativeVstEditorWindow::open(handle, &title) {
+                                Ok(win) => {
+                                    open_editors.insert(track_id, win);
+                                    pump_win32_messages();
+                                    let _ = bg_tx.send(BgResult::EditorOpened {
+                                        track_id,
+                                        title,
+                                        result: Ok(()),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = bg_tx.send(BgResult::EditorOpened {
+                                        track_id,
+                                        title,
+                                        result: Err(e.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    VstHostCmd::BringEditorToFront { track_id } => {
+                        if let Some(win) = open_editors.get(&track_id) {
+                            win.bring_to_front();
+                        }
+                    }
+                    VstHostCmd::CloseEditor { track_id } => {
+                        open_editors.remove(&track_id);
+                    }
+                    VstHostCmd::CloseAllEditors => {
+                        open_editors.clear();
+                    }
+                }
+            }
+
+            // Poll open plugin editors at ~15 Hz (never spamming EFF_EDIT_IDLE at 60 Hz!)
+            if !open_editors.is_empty() && last_idle_poll.elapsed().as_millis() >= 65 {
+                last_idle_poll = Instant::now();
+                let closed_ids: Vec<u64> = open_editors
+                    .iter_mut()
+                    .filter_map(|(&tid, win)| if win.poll() { None } else { Some(tid) })
+                    .collect();
+                for tid in closed_ids {
+                    if let Some(win) = open_editors.remove(&tid) {
+                        let state_bytes = win.capture_state();
+                        drop(win);
+                        let _ = bg_tx.send(BgResult::EditorClosed {
+                            track_id: tid,
+                            state_bytes,
+                        });
+                    }
+                }
+            }
+
+            if !open_editors.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
         }
     });
-    job_tx
+    cmd_tx
 }
 
 pub struct PrismApp {
@@ -193,10 +322,10 @@ pub struct PrismApp {
     scanned_vst3s: Vec<ScannedPlugin>,
     bg_tx: Sender<BgResult>,
     bg_rx: Receiver<BgResult>,
-    vst_load_tx: Sender<VstLoadJob>,
+    vst_load_tx: Sender<VstHostCmd>,
     vst_load_gen: Arc<AtomicU64>,
     vst_editor_handles: HashMap<u64, VstEditorHandle>,
-    open_vst_editors: HashMap<u64, NativeVstEditorWindow>,
+    open_vst_editors: HashSet<u64>,
     renaming_track_id: Option<u64>,
     rename_buf: String,
     synth_popup_track_id: Option<u64>,
@@ -271,7 +400,7 @@ impl PrismApp {
             vst_load_tx,
             vst_load_gen,
             vst_editor_handles: HashMap::new(),
-            open_vst_editors: HashMap::new(),
+            open_vst_editors: HashSet::new(),
             renaming_track_id: None,
             rename_buf: String::new(),
             synth_popup_track_id: None,
@@ -306,14 +435,24 @@ impl PrismApp {
         app
     }
 
-    fn reload_vst_track_async(&mut self, track_id: u64, vp: VstPluginParams) {
+    fn close_vst_editor(&mut self, track_id: u64) {
         self.open_vst_editors.remove(&track_id);
+        let _ = self.vst_load_tx.send(VstHostCmd::CloseEditor { track_id });
+    }
+
+    fn close_all_vst_editors(&mut self) {
+        self.open_vst_editors.clear();
+        let _ = self.vst_load_tx.send(VstHostCmd::CloseAllEditors);
+    }
+
+    fn reload_vst_track_async(&mut self, track_id: u64, vp: VstPluginParams) {
+        self.close_vst_editor(track_id);
         self.vst_editor_handles.remove(&track_id);
         let eff = self.project.global_vst_mode.resolve(vp.mode);
         let generation = self.vst_load_gen.load(Ordering::Relaxed);
         let label = format!("{} [{}]", vp.plugin_name, eff.label());
         self.status_text = format!("Loading {label}...");
-        let _ = self.vst_load_tx.send(VstLoadJob {
+        let _ = self.vst_load_tx.send(VstHostCmd::Load(VstLoadJob {
             generation,
             track_id,
             label,
@@ -322,11 +461,11 @@ impl PrismApp {
             sample_rate: self.engine.sample_rate,
             ordinal: 1,
             total: 1,
-        });
+        }));
     }
 
     fn reload_all_vst_tracks(&mut self) {
-        self.open_vst_editors.clear();
+        self.close_all_vst_editors();
         self.vst_editor_handles.clear();
         let generation = self.vst_load_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let targets: Vec<(u64, String, VstPluginParams)> = self
@@ -346,7 +485,7 @@ impl PrismApp {
         for (i, (tid, tname, vp)) in targets.into_iter().enumerate() {
             let eff = self.project.global_vst_mode.resolve(vp.mode);
             let label = format!("{tname} ({}) [{}]", vp.plugin_name, eff.label());
-            let _ = self.vst_load_tx.send(VstLoadJob {
+            let _ = self.vst_load_tx.send(VstHostCmd::Load(VstLoadJob {
                 generation,
                 track_id: tid,
                 label,
@@ -355,7 +494,7 @@ impl PrismApp {
                 sample_rate: self.engine.sample_rate,
                 ordinal: i + 1,
                 total,
-            });
+            }));
         }
     }
 
@@ -445,6 +584,36 @@ impl PrismApp {
                         }
                     }
                 }
+                BgResult::EditorOpened {
+                    track_id,
+                    title,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        self.open_vst_editors.insert(track_id);
+                        self.status_text = format!("Opened native plugin GUI: {title}");
+                    }
+                    Err(e) => {
+                        self.open_vst_editors.remove(&track_id);
+                        self.status_text = format!("Could not open plugin GUI: {e}");
+                    }
+                },
+                BgResult::EditorClosed {
+                    track_id,
+                    state_bytes,
+                } => {
+                    self.open_vst_editors.remove(&track_id);
+                    if let Some(bytes) = state_bytes
+                        && !bytes.is_empty()
+                        && let Some(track) =
+                            self.project.tracks.iter_mut().find(|t| t.id == track_id)
+                        && let InstrumentKind::VstPlugin(vp) = &mut track.instrument
+                    {
+                        vp.vst3_state_hex = Some(VstPluginParams::encode_state_hex(&bytes));
+                        need_sync = true;
+                        self.status_text = "Closed plugin GUI & saved updated preset state.".into();
+                    }
+                }
                 BgResult::KitCaptured { track_id, kit_path } => match kit_path {
                     Ok(kp) => {
                         let mut reload_spec = None;
@@ -526,13 +695,14 @@ impl PrismApp {
             return;
         }
         self.select_track(track_idx);
+        let tid = self.project.tracks[track_idx].id;
         match payload {
             BrowserDragPayload::Sample(path) => match load_sample_file(&path) {
                 Ok(loaded) => {
+                    self.close_vst_editor(tid);
+                    self.vst_editor_handles.remove(&tid);
+                    let mut tname = String::new();
                     if let Some(track) = self.project.tracks.get_mut(track_idx) {
-                        let tid = track.id;
-                        self.open_vst_editors.remove(&tid);
-                        self.vst_editor_handles.remove(&tid);
                         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                             track.name = stem.to_string();
                         }
@@ -542,34 +712,33 @@ impl PrismApp {
                         };
                         sp.sample_path = Some(loaded.path.clone());
                         track.instrument = InstrumentKind::Sampler(sp);
-                        let tname = track.name.clone();
-                        self.sync_project();
-                        self.engine.send(AudioCommand::SetLoadedSample {
-                            track_id: tid,
-                            sample: Some(Arc::clone(&loaded)),
-                        });
-                        self.engine.send(AudioCommand::PreviewOneShot {
-                            sample: Some(loaded),
-                            drum: BuiltinDrum::Kick,
-                        });
-                        self.status_text = format!(
-                            "Replaced track '{}' with sample: {}",
-                            tname,
-                            path.file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default()
-                        );
+                        tname = track.name.clone();
                     }
+                    self.sync_project();
+                    self.engine.send(AudioCommand::SetLoadedSample {
+                        track_id: tid,
+                        sample: Some(Arc::clone(&loaded)),
+                    });
+                    self.engine.send(AudioCommand::PreviewOneShot {
+                        sample: Some(loaded),
+                        drum: BuiltinDrum::Kick,
+                    });
+                    self.status_text = format!(
+                        "Replaced track '{}' with sample: {}",
+                        tname,
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    );
                 }
                 Err(e) => {
                     self.status_text = format!("Sample load error: {e}");
                 }
             },
             BrowserDragPayload::BuiltinDrum(drum) => {
+                self.close_vst_editor(tid);
+                self.vst_editor_handles.remove(&tid);
                 if let Some(track) = self.project.tracks.get_mut(track_idx) {
-                    let tid = track.id;
-                    self.open_vst_editors.remove(&tid);
-                    self.vst_editor_handles.remove(&tid);
                     track.name = drum.label().to_string();
                     let mut sp = match &track.instrument {
                         InstrumentKind::Sampler(existing) => existing.clone(),
@@ -578,31 +747,33 @@ impl PrismApp {
                     sp.builtin_drum = drum;
                     sp.sample_path = None;
                     track.instrument = InstrumentKind::Sampler(sp);
-                    self.sync_project();
-                    self.engine.send(AudioCommand::SetLoadedSample {
-                        track_id: tid,
-                        sample: None,
-                    });
-                    self.engine.send(AudioCommand::PreviewOneShot {
-                        sample: None,
-                        drum,
-                    });
-                    self.status_text = format!("Replaced track with built-in drum: {}", drum.label());
                 }
+                self.sync_project();
+                self.engine.send(AudioCommand::SetLoadedSample {
+                    track_id: tid,
+                    sample: None,
+                });
+                self.engine.send(AudioCommand::PreviewOneShot {
+                    sample: None,
+                    drum,
+                });
+                self.status_text = format!("Replaced track with built-in drum: {}", drum.label());
             }
             BrowserDragPayload::SynthPreset(preset) => {
+                self.close_vst_editor(tid);
+                self.vst_editor_handles.remove(&tid);
+                let pname = preset.preset_name.clone();
+                let mut tname = String::new();
                 if let Some(track) = self.project.tracks.get_mut(track_idx) {
-                    let tid = track.id;
-                    self.open_vst_editors.remove(&tid);
-                    self.vst_editor_handles.remove(&tid);
-                    let pname = preset.preset_name.clone();
-                    let tname = track.name.clone();
+                    tname = track.name.clone();
                     track.instrument = InstrumentKind::PrismSynth(preset);
-                    self.sync_project();
-                    self.status_text = format!("Applied PrismSynth preset '{pname}' to '{tname}'");
                 }
+                self.sync_project();
+                self.status_text = format!("Applied PrismSynth preset '{pname}' to '{tname}'");
             }
             BrowserDragPayload::Kit(path) => {
+                self.close_vst_editor(tid);
+                self.vst_editor_handles.remove(&tid);
                 let kit_name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -617,15 +788,12 @@ impl PrismApp {
                     vst3_state_hex: None,
                 };
                 if let Some(track) = self.project.tracks.get_mut(track_idx) {
-                    let tid = track.id;
-                    self.open_vst_editors.remove(&tid);
-                    self.vst_editor_handles.remove(&tid);
                     track.name = kit_name.clone();
                     track.instrument = InstrumentKind::VstPlugin(vp.clone());
-                    self.sync_project();
-                    self.reload_vst_track_async(tid, vp);
-                    self.status_text = format!("Loaded portable kit '{kit_name}'");
                 }
+                self.sync_project();
+                self.reload_vst_track_async(tid, vp);
+                self.status_text = format!("Loaded portable kit '{kit_name}'");
             }
         }
     }
@@ -972,8 +1140,10 @@ impl PrismApp {
     }
 
     fn open_vst_editor(&mut self, track_id: u64) {
-        if let Some(win) = self.open_vst_editors.get(&track_id) {
-            win.bring_to_front();
+        if self.open_vst_editors.contains(&track_id) {
+            let _ = self
+                .vst_load_tx
+                .send(VstHostCmd::BringEditorToFront { track_id });
             return;
         }
         let Some(handle) = self.vst_editor_handles.get(&track_id).cloned() else {
@@ -990,15 +1160,12 @@ impl PrismApp {
                 _ => format!("{} (PrismDAW)", t.name),
             })
             .unwrap_or_else(|| "VST Plugin Editor (PrismDAW)".into());
-        match NativeVstEditorWindow::open(handle, &title) {
-            Ok(win) => {
-                self.open_vst_editors.insert(track_id, win);
-                self.status_text = format!("Opened native plugin GUI: {title}");
-            }
-            Err(e) => {
-                self.status_text = format!("Could not open plugin GUI: {e}");
-            }
-        }
+        self.status_text = format!("Opening native plugin GUI: {title}...");
+        let _ = self.vst_load_tx.send(VstHostCmd::OpenEditor {
+            track_id,
+            handle,
+            title,
+        });
     }
 
     fn sync_vst_state(&mut self, track_id: u64) -> bool {
@@ -1023,34 +1190,8 @@ impl PrismApp {
         }
     }
 
-    fn poll_open_vst_editors(&mut self) {
-        let closed_ids: Vec<u64> = self
-            .open_vst_editors
-            .iter_mut()
-            .filter_map(|(&tid, win)| if win.poll() { None } else { Some(tid) })
-            .collect();
-        let mut any_synced = false;
-        for tid in closed_ids {
-            if let Some(win) = self.open_vst_editors.remove(&tid) {
-                if let Some(bytes) = win.capture_state()
-                    && !bytes.is_empty()
-                    && let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == tid)
-                    && let InstrumentKind::VstPlugin(vp) = &mut track.instrument
-                {
-                    vp.vst3_state_hex = Some(VstPluginParams::encode_state_hex(&bytes));
-                    any_synced = true;
-                }
-                drop(win);
-            }
-        }
-        if any_synced {
-            self.sync_project();
-            self.status_text = "Closed plugin GUI & saved updated preset state.".into();
-        }
-    }
-
     fn do_new_project(&mut self) {
-        self.open_vst_editors.clear();
+        self.close_all_vst_editors();
         self.vst_editor_handles.clear();
         self.renaming_track_id = None;
         self.engine.send(AudioCommand::StopAndRewind);
@@ -1130,7 +1271,6 @@ impl PrismApp {
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.poll_bg_results();
-        self.poll_open_vst_editors();
         let playing = self.engine.is_playing();
         let playhead_beat = self.engine.playhead_beat();
         let (peak_l, peak_r) = self.engine.master_peaks();
@@ -1179,8 +1319,7 @@ impl PrismApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 7))
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_HAIRLINE)),
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1250,7 +1389,7 @@ impl PrismApp {
                             ui.separator();
                             ui.menu_button("Example Songs", |ui| {
                                 if ui.button("Cyberspace — DP3Softworks (140 BPM)").clicked() {
-                                    self.open_vst_editors.clear();
+                                    self.close_all_vst_editors();
                                     self.vst_editor_handles.clear();
                                     self.engine.send(AudioCommand::StopAndRewind);
                                     self.project = Project::demo_cyberspace();
@@ -1265,7 +1404,7 @@ impl PrismApp {
                                     ui.close_menu();
                                 }
                                 if ui.button("Prism Demo (124 BPM)").clicked() {
-                                    self.open_vst_editors.clear();
+                                    self.close_all_vst_editors();
                                     self.vst_editor_handles.clear();
                                     self.engine.send(AudioCommand::StopAndRewind);
                                     self.project = Project::demo_project();
@@ -1282,7 +1421,7 @@ impl PrismApp {
                             });
                             ui.separator();
                             if ui.button("Exit").clicked() {
-                                self.open_vst_editors.clear();
+                                self.close_all_vst_editors();
                                 self.exit_requested = true;
                                 ui.close_menu();
                             }
@@ -1488,8 +1627,7 @@ impl PrismApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1540,8 +1678,7 @@ impl PrismApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(BG_PANEL)
-                        .inner_margin(egui::Margin::symmetric(10, 7))
-                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                        .inner_margin(egui::Margin::symmetric(10, 7)),
                 )
                 .show(ctx, |ui| {
                     self.ensure_valid_selection();
@@ -1573,15 +1710,14 @@ impl PrismApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(BG_PANEL)
-                        .inner_margin(egui::Margin::symmetric(8, 8))
-                        .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+                        .inner_margin(egui::Margin::symmetric(8, 8)),
                 )
                 .show(ctx, |ui| {
                     let browser_actions = self.browser.show(ui, &self.user_presets);
                     for act in browser_actions {
                         match act {
                             BrowserAction::LoadExample(key) => {
-                                self.open_vst_editors.clear();
+                                self.close_all_vst_editors();
                                 self.vst_editor_handles.clear();
                                 self.engine.send(AudioCommand::StopAndRewind);
                                 self.project = if key == "cyberspace" {
@@ -1723,8 +1859,7 @@ impl PrismApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(8, 8))
-                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+                    .inner_margin(egui::Margin::symmetric(8, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1758,9 +1893,11 @@ impl PrismApp {
                 let pointer_pos = ui.input(|i| i.pointer.hover_pos());
                 let tracks_panel_rect = ui.max_rect();
 
-                let card_w = (ui.available_width() - 12.0).max(210.0);
-                let inner_w = (card_w - 16.0).max(190.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let card_w = (ui.available_width() - 18.0).max(185.0);
+                let inner_w = (card_w - 18.0).max(165.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([true, false])
+                    .show(ui, |ui| {
                     ui.set_max_width(card_w);
                     for (idx, track) in self.project.tracks.iter_mut().enumerate() {
                         let tid = track.id;
@@ -1774,7 +1911,7 @@ impl PrismApp {
                             .vst_editor_handles
                             .get(&tid)
                             .is_some_and(|h| h.is_alive() && h.is_supported());
-                        let editor_open = self.open_vst_editors.contains_key(&tid);
+                        let editor_open = self.open_vst_editors.contains(&tid);
                         let inst_badge = match &track.instrument {
                             InstrumentKind::VstPlugin(v) => v.plugin_name.clone(),
                             InstrumentKind::PrismSynth(p) => p.preset_name.clone(),
@@ -2133,7 +2270,7 @@ impl PrismApp {
                     && self.project.tracks.len() > 1
                 {
                     let removed_id = self.project.tracks[idx].id;
-                    self.open_vst_editors.remove(&removed_id);
+                    self.close_vst_editor(removed_id);
                     self.vst_editor_handles.remove(&removed_id);
                     self.project.tracks.remove(idx);
                     self.ensure_valid_selection();
@@ -2152,8 +2289,7 @@ impl PrismApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE)),
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ctx, |ui| {
                 self.ensure_valid_selection();
@@ -2166,7 +2302,7 @@ impl PrismApp {
                         .vst_editor_handles
                         .get(&track_id)
                         .is_some_and(|h| h.is_alive() && h.is_supported());
-                    let vst_editor_open = self.open_vst_editors.contains_key(&track_id);
+                    let vst_editor_open = self.open_vst_editors.contains(&track_id);
                     let actions = show_instrument_panel(
                         ui,
                         &name,

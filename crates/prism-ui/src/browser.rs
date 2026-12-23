@@ -160,7 +160,8 @@ impl BrowserState {
         });
 
         ui.add_space(2.0);
-        // Recessed Search Well
+        // Recessed Search Well (fixed max width so SidePanel never drifts wider on repaint!)
+        let search_w = (ui.available_width() - 28.0).clamp(90.0, 290.0);
         egui::Frame::NONE
             .fill(BG_WELL)
             .corner_radius(CornerRadius::same(5))
@@ -172,7 +173,7 @@ impl BrowserState {
                         egui::TextEdit::singleline(&mut self.search)
                             .frame(false)
                             .hint_text("Search projects, kits, samples...")
-                            .desired_width((ui.available_width() - 18.0).max(60.0)),
+                            .desired_width(search_w),
                     );
                     if !self.search.is_empty() && ui.small_button("×").clicked() {
                         self.search.clear();
@@ -186,7 +187,7 @@ impl BrowserState {
 
         egui::ScrollArea::vertical()
             .id_salt("fl_browser_scroll")
-            .auto_shrink([false, false])
+            .auto_shrink([true, false])
             .show(ui, |ui| {
                 // 1. Example Songs (double-click or right-click -> Load so single-click never wipes work!)
                 let examples = [

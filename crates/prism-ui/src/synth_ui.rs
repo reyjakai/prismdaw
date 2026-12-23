@@ -267,6 +267,7 @@ fn show_prism_synth_ui(
         ui.label(egui::RichText::new("PRISM SYNTH").strong().size(11.0).color(TEXT_SECONDARY));
         ui.label(egui::RichText::new("• 64-Partial Additive").size(10.5).color(TEXT_MUTED));
     });
+    let rack_btn_w = (ui.available_width() - 8.0).max(160.0);
     if ui
         .add(
             egui::Button::new(
@@ -275,7 +276,7 @@ fn show_prism_synth_ui(
                     .strong()
                     .color(TEXT_PRIMARY),
             )
-            .min_size(Vec2::new(ui.available_width(), 26.0))
+            .min_size(Vec2::new(rack_btn_w, 26.0))
             .fill(Color32::from_rgb(42, 34, 38))
             .stroke(Stroke::new(
                 1.0_f32,
@@ -377,8 +378,9 @@ fn show_prism_synth_ui(
         actions.push(SynthUiAction::ParamsChanged);
     }
 
-    // Live 64-Partial Harmor Harmonic Spectrum Visualizer (Obsidian Well + Subtle Grid!)
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 84.0), egui::Sense::hover());
+    // Live 64-Partial Harmor Harmonic Spectrum Visualizer (inset from panel edge so SidePanel never drifts!)
+    let spec_w = (ui.available_width() - 6.0).max(160.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(spec_w, 84.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 5.0, BG_VOID);
     for gy in 1..4 {

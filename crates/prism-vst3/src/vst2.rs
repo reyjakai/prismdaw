@@ -318,39 +318,11 @@ impl Vst2Plugin {
 
     #[cfg(target_os = "windows")]
     fn warm_up_async_loader(&mut self, max_ms: u64) {
-        #[repr(C)]
-        struct WinMsg {
-            hwnd: *mut c_void,
-            message: u32,
-            wparam: usize,
-            lparam: isize,
-            time: u32,
-            pt_x: i32,
-            pt_y: i32,
-        }
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn PeekMessageW(
-                msg: *mut WinMsg,
-                hwnd: *mut c_void,
-                min: u32,
-                max: u32,
-                remove: u32,
-            ) -> i32;
-            fn TranslateMessage(msg: *const WinMsg) -> i32;
-            fn DispatchMessageW(msg: *const WinMsg) -> isize;
-        }
         let mut bl = vec![0.0f32; self.max_block.min(512)];
         let mut br = vec![0.0f32; self.max_block.min(512)];
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_millis(max_ms) {
-            unsafe {
-                let mut msg: WinMsg = std::mem::zeroed();
-                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1) != 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
+            crate::editor::pump_win32_messages();
             self.process(&[], &mut bl, &mut br);
             std::thread::sleep(std::time::Duration::from_millis(15));
         }

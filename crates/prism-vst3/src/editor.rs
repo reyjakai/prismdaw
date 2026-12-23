@@ -439,8 +439,12 @@ mod win32_editor {
                 }
                 VstEditorHandle::Vst2 { effect_addr, .. } => {
                     let eff = *effect_addr as *mut c_void;
-                    let mut erect_ptr: *mut ERect = std::ptr::null_mut();
                     unsafe {
+                        // Show host HWND first & call EFF_EDIT_OPEN before EFF_EDIT_GET_RECT
+                        // (required by JUCE / EastWest Opus VST2 so it initializes cleanly!).
+                        ShowWindow(hwnd, SW_SHOW);
+                        let _ = crate::vst2::call_dispatcher(eff, EFF_EDIT_OPEN, 0, 0, hwnd, 0.0);
+                        let mut erect_ptr: *mut ERect = std::ptr::null_mut();
                         let _ = crate::vst2::call_dispatcher(
                             eff,
                             EFF_EDIT_GET_RECT,
@@ -457,26 +461,6 @@ mod win32_editor {
                                 resize_hwnd_client(hwnd, w, h);
                             }
                         }
-                        let _ = crate::vst2::call_dispatcher(eff, EFF_EDIT_OPEN, 0, 0, hwnd, 0.0);
-                        // Some VST2s populate rect only after EFF_EDIT_OPEN
-                        let mut erect_ptr2: *mut ERect = std::ptr::null_mut();
-                        let _ = crate::vst2::call_dispatcher(
-                            eff,
-                            EFF_EDIT_GET_RECT,
-                            0,
-                            0,
-                            &mut erect_ptr2 as *mut *mut ERect as *mut c_void,
-                            0.0,
-                        );
-                        if !erect_ptr2.is_null() {
-                            let er = &*erect_ptr2;
-                            let w = (er.right - er.left) as i32;
-                            let h = (er.bottom - er.top) as i32;
-                            if w >= 100 && h >= 80 {
-                                resize_hwnd_client(hwnd, w, h);
-                            }
-                        }
-                        ShowWindow(hwnd, SW_SHOW);
                         SetForegroundWindow(hwnd);
                     }
                     EditorInner::Vst2 {
@@ -591,10 +575,61 @@ mod win32_editor {
             }
         }
     }
+    /// Pump pending Win32 messages on the current STA thread (keeps JUCE / Opus / Kontakt GUIs
+    /// responsive when hosted on the dedicated VST STA worker thread!).
+    pub fn pump_win32_messages() {
+        #[repr(C)]
+        struct Msg {
+            hwnd: Hwnd,
+            message: u32,
+            wparam: Wparam,
+            lparam: Lparam,
+            time: u32,
+            pt_x: i32,
+            pt_y: i32,
+            lprivate: u32,
+        }
+        const PM_REMOVE: u32 = 0x0001;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn PeekMessageW(
+                lp_msg: *mut Msg,
+                h_wnd: Hwnd,
+                w_msg_filter_min: u32,
+                w_msg_filter_max: u32,
+                w_remove_msg: u32,
+            ) -> c_int;
+            fn TranslateMessage(lp_msg: *const Msg) -> c_int;
+            fn DispatchMessageW(lp_msg: *const Msg) -> Lresult;
+        }
+        let mut msg = Msg {
+            hwnd: std::ptr::null_mut(),
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            lprivate: 0,
+        };
+        let mut processed = 0;
+        unsafe {
+            while processed < 64
+                && PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                processed += 1;
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win32_editor::NativeVstEditorWindow;
+pub use win32_editor::{NativeVstEditorWindow, pump_win32_messages};
+
+#[cfg(not(target_os = "windows"))]
+pub fn pump_win32_messages() {}
 
 // =================================================================================================
 // Linux Proton-Bridged Floating Plugin Window Proxy

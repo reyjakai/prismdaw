@@ -329,4 +329,65 @@ mod tests {
 
         write_ppm(std::env::temp_dir().join("prismdaw_sw_frame.ppm"), &fb);
     }
+
+    #[test]
+    fn panel_widths_never_drift_on_mouse_move() {
+        let ctx = egui::Context::default();
+        let mut app = app::PrismApp::new(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1440.0));
+
+        // Warm up layout for 5 frames
+        for i in 0..5 {
+            let raw = egui::RawInput {
+                time: Some(i as f64 * 0.016),
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| app.ui(c));
+        }
+
+        let snap = |c: &egui::Context| -> [f32; 4] {
+            let b = egui::containers::panel::PanelState::load(c, egui::Id::new("browser_panel"))
+                .map(|s| s.rect.width())
+                .unwrap_or(0.0);
+            let t = egui::containers::panel::PanelState::load(c, egui::Id::new("tracks_panel"))
+                .map(|s| s.rect.width())
+                .unwrap_or(0.0);
+            let ins =
+                egui::containers::panel::PanelState::load(c, egui::Id::new("instrument_panel"))
+                    .map(|s| s.rect.width())
+                    .unwrap_or(0.0);
+            let mix = egui::containers::panel::PanelState::load(c, egui::Id::new("mixer_panel"))
+                .map(|s| s.rect.height())
+                .unwrap_or(0.0);
+            [b, t, ins, mix]
+        };
+
+        let before = snap(&ctx);
+        assert!(before[0] > 100.0 && before[1] > 100.0 && before[2] > 100.0 && before[3] > 100.0, "Expected real panel rects, got {before:?}");
+
+        // Simulate 40 consecutive mouse-move repaints across the whole window!
+        for i in 0..40 {
+            let pos = egui::pos2(120.0 + (i as f32) * 50.0, 40.0 + ((i * 37) % 1200) as f32);
+            let raw = egui::RawInput {
+                time: Some(0.1 + i as f64 * 0.016),
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |c| app.ui(c));
+        }
+
+        let after = snap(&ctx);
+        eprintln!("Panel dims before={before:?}, after 40 mouse moves={after:?}");
+        for (name, (a, b)) in ["browser", "tracks", "instrument", "mixer"]
+            .iter()
+            .zip(before.iter().zip(after.iter()))
+        {
+            assert!(
+                (a - b).abs() < 0.5,
+                "Panel '{name}' drifted on mouse move! before={a}, after={b}"
+            );
+        }
+    }
 }
