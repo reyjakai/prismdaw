@@ -264,8 +264,8 @@ fn show_prism_synth_ui(
     actions: &mut Vec<SynthUiAction>,
 ) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("PRISM SYNTH").strong().size(12.0).color(AMBER));
-        ui.label(egui::RichText::new("64-Partial Additive").size(10.5).color(TEXT_MUTED));
+        ui.label(egui::RichText::new("PRISM SYNTH").strong().size(11.0).color(TEXT_SECONDARY));
+        ui.label(egui::RichText::new("• 64-Partial Additive").size(10.5).color(TEXT_MUTED));
     });
     if ui
         .add(
@@ -273,11 +273,14 @@ fn show_prism_synth_ui(
                 egui::RichText::new("Open Synth Rack  (Knobs & Levers)")
                     .size(11.5)
                     .strong()
-                    .color(Color32::from_rgb(255, 224, 198)),
+                    .color(TEXT_PRIMARY),
             )
-            .min_size(Vec2::new(ui.available_width(), 24.0))
-            .fill(Color32::from_rgb(86, 40, 56))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(154, 78, 102)))
+            .min_size(Vec2::new(ui.available_width(), 26.0))
+            .fill(Color32::from_rgb(42, 34, 38))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(AMBER.r(), AMBER.g(), AMBER.b(), 145),
+            ))
             .corner_radius(egui::CornerRadius::same(5)),
         )
         .on_hover_text("Open floating Harmor-style rotary knob & lever GUI with bottom keyboard")
@@ -479,7 +482,7 @@ fn show_prism_synth_ui(
                     );
                     let mut log_v = (p.filter_cutoff.clamp(80.0, 16000.0).ln() - 80.0_f32.ln())
                         / (16000.0_f32.ln() - 80.0_f32.ln());
-                    if theme::studio_hslider(ui, &mut log_v, 0.0..=1.0, 0.71, EMERALD, 108.0).changed() {
+                    if theme::studio_hslider(ui, &mut log_v, 0.0..=1.0, 0.71, AMBER, 108.0).changed() {
                         p.filter_cutoff = (80.0_f32.ln()
                             + log_v.clamp(0.0, 1.0) * (16000.0_f32.ln() - 80.0_f32.ln()))
                         .exp();
@@ -606,7 +609,14 @@ fn slider(ui: &mut egui::Ui, label: &str, val: &mut f32, range: std::ops::RangeI
                 ui.label(egui::RichText::new(label).size(11.0).color(TEXT_SECONDARY));
             },
         );
-        let resp = theme::studio_hslider(ui, val, range.clone(), default_val, CYAN, 108.0);
+        let resp = theme::studio_hslider(
+            ui,
+            val,
+            range.clone(),
+            default_val,
+            Color32::from_rgb(165, 178, 202),
+            108.0,
+        );
         if resp.changed() {
             changed = true;
         }
@@ -619,6 +629,6 @@ fn slider(ui: &mut egui::Ui, label: &str, val: &mut f32, range: std::ops::RangeI
         };
         ui.label(egui::RichText::new(fmt).monospace().size(10.0).color(TEXT_MUTED));
     });
-    let _ = (BG_SURFACE, EMERALD, TEXT_PRIMARY);
+    let _ = (BG_SURFACE, CYAN, EMERALD, TEXT_PRIMARY);
     changed
 }

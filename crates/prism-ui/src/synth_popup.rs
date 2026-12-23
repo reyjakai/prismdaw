@@ -343,18 +343,18 @@ pub fn show_prism_synth_popup(
     let mut events = Vec::new();
     let mut changed = false;
 
-    let maroon_chassis = Color32::from_rgb(66, 36, 44);
-    let maroon_card = Color32::from_rgb(52, 28, 35);
-    let maroon_stroke = Color32::from_rgb(108, 62, 74);
+    let maroon_chassis = Color32::from_rgb(44, 29, 36);
+    let maroon_card = Color32::from_rgb(33, 22, 28);
+    let maroon_stroke = Color32::from_rgb(76, 52, 62);
 
-    let slate_chassis = Color32::from_rgb(33, 36, 44);
-    let slate_card = Color32::from_rgb(26, 29, 36);
-    let slate_stroke = Color32::from_rgb(62, 68, 82);
+    let slate_chassis = Color32::from_rgb(24, 27, 34);
+    let slate_card = Color32::from_rgb(19, 22, 28);
+    let slate_stroke = Color32::from_rgb(46, 52, 66);
 
-    let green = Color32::from_rgb(80, 232, 148);
-    let cyan = Color32::from_rgb(92, 205, 255);
-    let amber = Color32::from_rgb(255, 178, 72);
-    let magenta = Color32::from_rgb(228, 108, 224);
+    let green = Color32::from_rgb(66, 214, 148);
+    let cyan = Color32::from_rgb(104, 198, 238);
+    let amber = Color32::from_rgb(245, 162, 68);
+    let magenta = Color32::from_rgb(212, 118, 210);
 
     egui::Window::new(format!("PrismSynth — {track_name}"))
         .id(egui::Id::new("prism_synth_harmor_popup"))

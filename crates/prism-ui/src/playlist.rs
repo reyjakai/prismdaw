@@ -49,20 +49,21 @@ impl PlaylistState {
     ) -> Vec<PlaylistEvent> {
         let mut events = Vec::new();
 
-        ui.horizontal(|ui| {
-            theme::section_header(ui, "PLAYLIST", CYAN);
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Click/drag clips  •  R-Click delete  •  Ruler seek  •  Ctrl+Wheel zoom")
-                    .size(10.5)
-                    .color(TEXT_MUTED),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                theme::studio_hslider(ui, &mut self.pixels_per_beat, 8.0..=120.0, 28.0, CYAN, 76.0)
-                    .on_hover_text("Ctrl+Wheel: Zoom track (H+V)  |  Alt+Wheel: Lane height");
-                ui.label(egui::RichText::new("Zoom").size(10.5).color(TEXT_MUTED));
-            });
+    ui.horizontal(|ui| {
+        theme::section_header(ui, "PLAYLIST", TEXT_MUTED);
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Drag clips  •  R-Click delete  •  Ruler seek  •  Ctrl+Wheel zoom")
+                .size(10.5)
+                .color(TEXT_MUTED),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::studio_hslider(ui, &mut self.pixels_per_beat, 8.0..=120.0, 28.0, AMBER, 72.0)
+                .on_hover_text("Ctrl+Wheel: Zoom track (H+V)  |  Alt+Wheel: Lane height");
+            ui.label(egui::RichText::new("Zoom").size(10.5).color(TEXT_MUTED));
         });
+    });
+    let _ = CYAN;
         ui.add_space(3.0);
 
         let avail = ui.available_rect_before_wrap();
@@ -215,7 +216,7 @@ impl PlaylistState {
                 bp.rect_filled(
                     Rect::from_min_max(Pos2::new(x0, body_rect.min.y), Pos2::new(x1, body_rect.max.y)),
                     0.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 5),
+                    Color32::from_black_alpha(16),
                 );
             }
             rp.line_segment(

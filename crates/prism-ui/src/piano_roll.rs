@@ -257,20 +257,31 @@ impl PianoRollState {
                     }
                 });
 
-            theme::pill_toggle(
-                ui,
-                "Ghost",
-                ghost_notes,
-                CYAN,
-                Some("Show other tracks' notes subtly greyed out behind active track"),
-            );
-            theme::pill_toggle(
-                ui,
-                "Vel",
-                show_velocity,
-                EMERALD,
-                Some("Show velocity lane"),
-            );
+            egui::Frame::NONE
+                .fill(BG_WELL)
+                .corner_radius(egui::CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(2, 1))
+                .stroke(Stroke::new(0.8_f32, BORDER_SUBTLE))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        theme::segment_toggle(
+                            ui,
+                            "Ghost",
+                            ghost_notes,
+                            Some(TEXT_PRIMARY),
+                            Some("Show other tracks' notes subtly greyed out behind active track"),
+                        );
+                        theme::segment_toggle(
+                            ui,
+                            "Vel",
+                            show_velocity,
+                            Some(TEXT_PRIMARY),
+                            Some("Show velocity lane"),
+                        );
+                    });
+                });
+            let _ = (CYAN, EMERALD);
 
             ui.label(egui::RichText::new("Scale").size(10.5).color(TEXT_MUTED));
             egui::ComboBox::from_id_salt("pr_root")
@@ -718,17 +729,17 @@ impl PianoRollState {
             let row_bg = if self.scale != ScaleKind::Off {
                 if in_scale {
                     if p % 12 == self.scale_root % 12 {
-                        Color32::from_rgb(33, 39, 54)
+                        Color32::from_rgb(31, 35, 45)
                     } else {
-                        Color32::from_rgb(26, 30, 41)
+                        Color32::from_rgb(24, 27, 35)
                     }
                 } else {
-                    Color32::from_rgb(17, 20, 27)
+                    Color32::from_rgb(16, 18, 24)
                 }
             } else if black {
-                Color32::from_rgb(20, 23, 31)
+                Color32::from_rgb(18, 21, 27)
             } else {
-                Color32::from_rgb(26, 30, 40)
+                Color32::from_rgb(24, 27, 35)
             };
 
             grid_painter.rect_filled(
@@ -817,7 +828,24 @@ impl PianoRollState {
             events.push(PianoRollEvent::PreviewOff { pitch: old_p });
         }
 
-        // --- Draw Vertical Beat & Snap Grid Lines ---
+        // --- Draw Subtle Alternating Bar Shading + Vertical Beat & Snap Grid Lines ---
+        let first_bar_pr = (self.scroll_x_beats / 4.0).floor().max(0.0) as i32;
+        let vis_bars_pr = (visible_beats / 4) + 2;
+        for bar in first_bar_pr..=(first_bar_pr + vis_bars_pr) {
+            if bar % 2 == 1 {
+                let bx0 = beat_to_x((bar * 4) as f64);
+                let bx1 = beat_to_x(((bar + 1) * 4) as f64);
+                grid_painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(bx0, grid_rect.min.y),
+                        Pos2::new(bx1, grid_rect.max.y),
+                    ),
+                    0.0,
+                    Color32::from_black_alpha(18),
+                );
+            }
+        }
+
         let sub_step = if self.snap == SnapGrid::Free {
             0.25
         } else {

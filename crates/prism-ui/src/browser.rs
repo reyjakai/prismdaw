@@ -146,7 +146,7 @@ impl BrowserState {
 
         // Header bar: BROWSER + Add Folder
         ui.horizontal(|ui| {
-            theme::section_header(ui, "BROWSER", AMBER);
+            theme::section_header(ui, "BROWSER", TEXT_MUTED);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("+ Folder")
@@ -202,7 +202,7 @@ impl BrowserState {
                         egui::RichText::new("Example Songs")
                             .strong()
                             .size(11.5)
-                            .color(CYAN),
+                            .color(TEXT_PRIMARY),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -238,7 +238,7 @@ impl BrowserState {
                         egui::RichText::new("Built-in Drums")
                             .strong()
                             .size(11.5)
-                            .color(AMBER),
+                            .color(TEXT_PRIMARY),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -315,7 +315,7 @@ impl BrowserState {
                         egui::RichText::new("Synth Presets")
                             .strong()
                             .size(11.5)
-                            .color(VIOLET),
+                            .color(TEXT_PRIMARY),
                     )
                     .default_open(searching || !matching_user.is_empty())
                     .show(ui, |ui| {
@@ -393,10 +393,10 @@ impl BrowserState {
                 // 4. Captured Portable Kits (.prismkit — Harmor, VSTs, zero-dep on Win & Linux!)
                 if !self.kit_roots.is_empty() {
                     egui::CollapsingHeader::new(
-                        egui::RichText::new("Captured Kits (.prismkit)")
+                        egui::RichText::new("Captured Kits")
                             .strong()
                             .size(11.5)
-                            .color(EMERALD),
+                            .color(TEXT_PRIMARY),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -425,7 +425,7 @@ impl BrowserState {
                         egui::RichText::new("Projects")
                             .strong()
                             .size(11.5)
-                            .color(EMERALD),
+                            .color(TEXT_PRIMARY),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
@@ -453,7 +453,7 @@ impl BrowserState {
                     egui::RichText::new("Samples & Folders")
                         .strong()
                         .size(11.5)
-                        .color(GOLD),
+                        .color(TEXT_PRIMARY),
                 )
                 .default_open(true)
                 .show(ui, |ui| {
@@ -466,7 +466,7 @@ impl BrowserState {
                             .color(TEXT_MUTED),
                         );
                     }
-                    let _ = (TEXT_PRIMARY, TEXT_SECONDARY, Vec2::ZERO);
+                    let _ = (AMBER, CYAN, EMERALD, GOLD, VIOLET, TEXT_SECONDARY, Vec2::ZERO);
                     for root in &self.custom_roots {
                         if !searching || nodes_match(&root.nodes, &query) {
                             ui.horizontal(|ui| {
